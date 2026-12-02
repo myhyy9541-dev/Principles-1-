@@ -107,7 +107,6 @@ public final class WaselApplication {
             });
         } catch (Throwable error) {
             error.printStackTrace();
-            if (runtime != null) runtime.close();
             showError("تعذر تشغيل واصل Java: " + (error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage()));
             shutdown();
         }
@@ -129,7 +128,9 @@ public final class WaselApplication {
         windows.put(id, managed); keyedWindows.put(key, id);
         if ("monitor".equals(role)) { this.browser = nextBrowser; this.frame = nextFrame; }
         if ("monitor".equals(role)) nextFrame.addWindowListener(new java.awt.event.WindowAdapter() {
-            @Override public void windowClosing(java.awt.event.WindowEvent event) { hideMainWindow(); }
+            @Override public void windowClosing(java.awt.event.WindowEvent event) {
+                if (trayIcon == null) shutdown(); else hideMainWindow();
+            }
         });
         else if ("call".equals(role)) nextFrame.addWindowListener(new java.awt.event.WindowAdapter() {
             @Override public void windowClosing(java.awt.event.WindowEvent event) {
@@ -326,18 +327,28 @@ public final class WaselApplication {
         if (exiting) return;
         exiting = true;
         downloadPreparation.shutdownNow();
-        if (runtime != null) runtime.close();
-        for (ManagedWindow window : windows.values()) {
-            try { window.browser.close(true); } catch (Exception ignored) { }
-            try { window.frame.dispose(); } catch (Exception ignored) { }
-        }
+        ManagedWindow[] closing = windows.values().toArray(ManagedWindow[]::new);
         windows.clear(); keyedWindows.clear();
-        if (cefClient != null) try { cefClient.dispose(); } catch (Exception ignored) { }
-        if (cefApp != null) try { cefApp.dispose(); } catch (Exception ignored) { }
-        if (trayIcon != null) try { SystemTray.getSystemTray().remove(trayIcon); } catch (Exception ignored) { }
-        try { if (processLock != null && processLock.isValid()) processLock.release(); } catch (IOException ignored) { }
-        try { if (lockChannel != null) lockChannel.close(); } catch (IOException ignored) { }
-        browser = null; frame = null;
-        System.exit(0);
+        Thread watchdog = new Thread(() -> {
+            try { Thread.sleep(15_000); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+            Runtime.getRuntime().halt(0);
+        }, "wasel-shutdown-deadline");
+        watchdog.setDaemon(true); watchdog.start();
+        Thread cleanup = new Thread(() -> {
+            try {
+                try { if (runtime != null) runtime.close(); } catch (Throwable ignored) { }
+                for (ManagedWindow window : closing) {
+                    try { window.browser.close(true); } catch (Throwable ignored) { }
+                    try { window.frame.dispose(); } catch (Throwable ignored) { }
+                }
+                try { if (cefClient != null) cefClient.dispose(); } catch (Throwable ignored) { }
+                try { if (cefApp != null) cefApp.dispose(); } catch (Throwable ignored) { }
+                try { if (trayIcon != null) SystemTray.getSystemTray().remove(trayIcon); } catch (Throwable ignored) { }
+                try { if (processLock != null && processLock.isValid()) processLock.release(); } catch (IOException ignored) { }
+                try { if (lockChannel != null) lockChannel.close(); } catch (IOException ignored) { }
+                browser = null; frame = null;
+            } finally { System.exit(0); }
+        }, "wasel-shutdown-cleanup");
+        cleanup.setDaemon(false); cleanup.start();
     }
 }

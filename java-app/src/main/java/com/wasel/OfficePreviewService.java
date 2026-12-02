@@ -6,6 +6,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.apache.poi.openxml4j.util.ZipSecureFile;
 import org.apache.poi.hslf.usermodel.HSLFShape;
 import org.apache.poi.hslf.usermodel.HSLFSlide;
@@ -33,6 +40,14 @@ public final class OfficePreviewService {
     private static final int MAX_ROWS = 20_000;
     private static final int MAX_COLUMNS = 512;
     private static final int MAX_SLIDES = 500;
+    private static final int MAX_CONCURRENT_CONVERSIONS = 2;
+    private static final int MAX_QUEUED_CONVERSIONS = 2;
+    private static final long CONVERSION_TIMEOUT_SECONDS = 30;
+    private static final ThreadPoolExecutor CONVERSIONS = new ThreadPoolExecutor(
+            MAX_CONCURRENT_CONVERSIONS, MAX_CONCURRENT_CONVERSIONS, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(MAX_QUEUED_CONVERSIONS), task -> {
+                Thread thread = new Thread(task, "wasel-office-preview"); thread.setDaemon(true); return thread;
+            }, new ThreadPoolExecutor.AbortPolicy());
 
     static {
         ZipSecureFile.setMinInflateRatio(0.01d);
@@ -48,6 +63,27 @@ public final class OfficePreviewService {
     }
 
     public static String render(Path file, String filename) throws IOException {
+        if (!supports(filename)) throw new IOException("صيغة Office هذه غير مدعومة للمعاينة.");
+        long size = Files.size(file);
+        if (size > MAX_INPUT_BYTES) throw new IOException("حجم مستند Office يتجاوز حد المعاينة 32 ميغابايت.");
+        Future<String> conversion;
+        try { conversion = CONVERSIONS.submit(() -> renderNow(file, filename)); }
+        catch (RejectedExecutionException ex) { throw new IOException("خدمة معاينة Office مشغولة؛ حاول مجدداً بعد قليل.", ex); }
+        try { return conversion.get(CONVERSION_TIMEOUT_SECONDS, TimeUnit.SECONDS); }
+        catch (TimeoutException ex) {
+            conversion.cancel(true);
+            throw new IOException("تجاوزت معاينة Office مهلة 30 ثانية؛ قد يستمر تحليل POI في الخلفية حتى ينتهي الملف الحالي.", ex);
+        } catch (InterruptedException ex) {
+            conversion.cancel(true); Thread.currentThread().interrupt();
+            throw new IOException("أُلغيت معاينة Office بسبب إيقاف الطلب.", ex);
+        } catch (ExecutionException ex) {
+            Throwable cause = ex.getCause();
+            if (cause instanceof IOException io) throw io;
+            throw new IOException("تعذرت معاينة مستند Office.", cause);
+        }
+    }
+
+    private static String renderNow(Path file, String filename) throws IOException {
         if (!supports(filename)) throw new IOException("صيغة Office هذه غير مدعومة للمعاينة.");
         long size = Files.size(file);
         if (size > MAX_INPUT_BYTES) throw new IOException("حجم مستند Office يتجاوز حد المعاينة 32 ميغابايت.");

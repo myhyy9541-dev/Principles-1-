@@ -18,9 +18,11 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -41,16 +43,13 @@ public final class RoomStore implements AutoCloseable {
         filesDir = root.resolve("files"); historyPath = root.resolve("history.json");
         groupsPath = root.resolve("groups.json"); contactsPath = root.resolve("contacts.json");
         Files.createDirectories(filesDir);
-        try (var stream = Files.list(filesDir)) {
-            storedBytes = stream.filter(p -> !p.getFileName().toString().endsWith(".part"))
-                    .mapToLong(p -> { try { return Files.size(p); } catch (IOException e) { return 0; } }).sum();
-        }
         loadArray(groupsPath, groups); loadArray(contactsPath, contacts);
         try {
             Class.forName("org.sqlite.JDBC");
             historyDb = DriverManager.getConnection("jdbc:sqlite:" + root.resolve("history.db").toAbsolutePath());
             initializeHistoryDatabase();
             migrateLegacyHistory();
+            recoverUploadsAndReconcileFiles();
         } catch (ClassNotFoundException | SQLException ex) {
             throw new IOException("تعذر فتح قاعدة سجل الرسائل المحلية.", ex);
         }
@@ -66,6 +65,10 @@ public final class RoomStore implements AutoCloseable {
             statement.execute("CREATE INDEX IF NOT EXISTS idx_messages_time ON messages(time, id)");
             statement.execute("CREATE INDEX IF NOT EXISTS idx_messages_sender_time ON messages(sender_client_id, time, id)");
             statement.execute("CREATE INDEX IF NOT EXISTS idx_messages_recipient ON message_recipients(client_id, message_id)");
+            statement.execute("CREATE INDEX IF NOT EXISTS idx_messages_direct_lookup ON messages(channel, sender_client_id, to_id, time DESC, id DESC)");
+            statement.execute("CREATE INDEX IF NOT EXISTS idx_messages_group_time ON messages(group_id, time DESC, id DESC)");
+            statement.execute("CREATE TABLE IF NOT EXISTS upload_sessions (transfer_id TEXT PRIMARY KEY, sender_id TEXT NOT NULL, sender_client_id TEXT NOT NULL, size INTEGER NOT NULL, offset INTEGER NOT NULL, metadata TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+            statement.execute("CREATE TABLE IF NOT EXISTS completed_uploads (transfer_id TEXT PRIMARY KEY, sender_client_id TEXT NOT NULL, record_json TEXT NOT NULL, completed_at INTEGER NOT NULL)");
         }
     }
 
@@ -92,6 +95,69 @@ public final class RoomStore implements AutoCloseable {
             historyDb.rollback();
             throw ex;
         } finally { historyDb.setAutoCommit(previous); }
+    }
+
+    private void recoverUploadsAndReconcileFiles() throws SQLException, IOException {
+        List<JsonObject> sessions = new ArrayList<>();
+        try (Statement statement = historyDb.createStatement(); ResultSet rows = statement.executeQuery(
+                "SELECT transfer_id,sender_id,sender_client_id,size,metadata FROM upload_sessions")) {
+            while (rows.next()) {
+                JsonObject row = new JsonObject();
+                row.addProperty("transferId", rows.getString(1)); row.addProperty("senderId", rows.getString(2));
+                row.addProperty("senderClientId", rows.getString(3)); row.addProperty("size", rows.getLong(4));
+                row.addProperty("metadata", rows.getString(5)); sessions.add(row);
+            }
+        }
+        List<String> invalid = new ArrayList<>();
+        try (PreparedStatement update = historyDb.prepareStatement("UPDATE upload_sessions SET offset=?,updated_at=? WHERE transfer_id=?")) {
+            for (JsonObject row : sessions) {
+                String id = string(row, "transferId", ""); Path part = filesDir.resolve(id + ".part");
+                long declared = row.get("size").getAsLong();
+                if (!id.matches("(?i)[0-9a-f-]{36}") || declared < 1 || declared > MAX_FILE_BYTES || !Files.isRegularFile(part)) { invalid.add(id); continue; }
+                long actual = Files.size(part);
+                if (actual > declared) { Files.deleteIfExists(part); invalid.add(id); continue; }
+                JsonObject meta;
+                try { meta = JsonParser.parseString(row.get("metadata").getAsString()).getAsJsonObject(); }
+                catch (RuntimeException ex) { invalid.add(id); Files.deleteIfExists(part); continue; }
+                String sender = string(row, "senderClientId", "");
+                if (sender.isBlank()) { invalid.add(id); Files.deleteIfExists(part); continue; }
+                meta.addProperty("transferId", id); meta.addProperty("size", declared); meta.addProperty("offset", actual);
+                meta.addProperty("senderId", string(row, "senderId", "")); meta.addProperty("senderClientId", sender);
+                uploads.put(id, meta);
+                update.setLong(1, actual); update.setLong(2, System.currentTimeMillis()); update.setString(3, id); update.addBatch();
+            }
+            update.executeBatch();
+        }
+        try (PreparedStatement delete = historyDb.prepareStatement("DELETE FROM upload_sessions WHERE transfer_id=?")) {
+            for (String id : invalid) { delete.setString(1, id); delete.addBatch(); }
+            delete.executeBatch();
+        }
+        try (PreparedStatement prune = historyDb.prepareStatement("DELETE FROM completed_uploads WHERE completed_at<?")) {
+            prune.setLong(1, System.currentTimeMillis() - 30L * 24 * 60 * 60 * 1000); prune.executeUpdate();
+        }
+        Set<String> referenced = new HashSet<>();
+        try (Statement statement = historyDb.createStatement(); ResultSet rows = statement.executeQuery("SELECT payload FROM messages")) {
+            while (rows.next()) {
+                try {
+                    JsonObject message = JsonParser.parseString(rows.getString(1)).getAsJsonObject();
+                    if ("file".equals(string(message, "type", ""))) {
+                        String diskName = string(message, "diskName", string(message, "id", ""));
+                        if (diskName.matches("(?i)[0-9a-f-]{36}")) referenced.add(diskName);
+                    }
+                } catch (RuntimeException ignored) { }
+            }
+        }
+        storedBytes = 0;
+        try (var files = Files.list(filesDir)) {
+            for (Path file : files.filter(Files::isRegularFile).toList()) {
+                String name = file.getFileName().toString();
+                if (name.endsWith(".part")) {
+                    String id = name.substring(0, name.length() - 5);
+                    if (!uploads.containsKey(id)) Files.deleteIfExists(file);
+                } else if (!referenced.contains(name)) Files.deleteIfExists(file);
+                else storedBytes += Files.size(file);
+            }
+        }
     }
 
     private static void loadArray(Path path, JsonArray into) {
@@ -281,18 +347,60 @@ public final class RoomStore implements AutoCloseable {
         } catch (SQLException ex) { throw new IOException("تعذر حفظ إيصالات الرسائل.", ex); }
     }
 
+    private long reservedUploadBytes() {
+        long total = 0;
+        for (JsonObject upload : uploads.values()) {
+            try { total = Math.addExact(total, upload.get("size").getAsLong()); }
+            catch (RuntimeException ignored) { return Long.MAX_VALUE; }
+        }
+        return total;
+    }
+    private JsonObject completedUpload(String transferId, String senderClientId) throws IOException {
+        String owner, json;
+        try (PreparedStatement query = historyDb.prepareStatement("SELECT sender_client_id,record_json FROM completed_uploads WHERE transfer_id=?")) {
+            query.setString(1, transferId);
+            try (ResultSet row = query.executeQuery()) {
+                if (!row.next()) return null;
+                owner = row.getString(1); json = row.getString(2);
+            }
+        } catch (SQLException ex) { throw new IOException("تعذر التحقق من حالة النقل السابق.", ex); }
+        if (!senderClientId.equals(owner)) throw new IllegalArgumentException("معرف النقل مستخدم من عميل آخر.");
+        try { return JsonParser.parseString(json).getAsJsonObject(); }
+        catch (RuntimeException ex) { throw new IOException("سجل النقل المكتمل تالف.", ex); }
+    }
+    private void saveUploadSession(JsonObject meta) throws IOException {
+        try (PreparedStatement save = historyDb.prepareStatement("INSERT INTO upload_sessions(transfer_id,sender_id,sender_client_id,size,offset,metadata,updated_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(transfer_id) DO UPDATE SET sender_id=excluded.sender_id,sender_client_id=excluded.sender_client_id,size=excluded.size,offset=excluded.offset,metadata=excluded.metadata,updated_at=excluded.updated_at")) {
+            save.setString(1, string(meta, "transferId", "")); save.setString(2, string(meta, "senderId", ""));
+            save.setString(3, string(meta, "senderClientId", "")); save.setLong(4, meta.get("size").getAsLong());
+            save.setLong(5, meta.get("offset").getAsLong()); save.setString(6, GSON.toJson(meta)); save.setLong(7, System.currentTimeMillis()); save.executeUpdate();
+        } catch (SQLException ex) { throw new IOException("تعذر حفظ حالة رفع الملف.", ex); }
+    }
+    private void deleteUploadSession(String transferId) throws IOException {
+        try (PreparedStatement delete = historyDb.prepareStatement("DELETE FROM upload_sessions WHERE transfer_id=?")) { delete.setString(1, transferId); delete.executeUpdate(); }
+        catch (SQLException ex) { throw new IOException("تعذر إنهاء جلسة رفع الملف.", ex); }
+    }
     public synchronized long beginUpload(JsonObject input, String senderId, String senderClientId) throws IOException {
         String transferId = string(input, "transferId", "");
         if (!transferId.matches("(?i)[0-9a-f-]{36}")) throw new IllegalArgumentException("معرف النقل غير صالح.");
         long size = input.has("size") ? input.get("size").getAsLong() : -1;
         if (size < 1 || size > MAX_FILE_BYTES) throw new IllegalArgumentException("حجم الملف يجب ألا يتجاوز 1 غيغابايت.");
+        JsonObject completed = completedUpload(transferId, senderClientId);
+        if (completed != null) {
+            if (completed.get("size").getAsLong() != size) throw new IllegalArgumentException("معرف النقل أُعيد استخدامه بحجم مختلف.");
+            return size;
+        }
         Path part = filesDir.resolve(transferId + ".part");
         JsonObject old = uploads.get(transferId);
         if (old != null && !senderClientId.equals(string(old, "senderClientId", ""))) throw new IllegalArgumentException("معرف النقل مستخدم من عميل آخر.");
+        if (old != null && old.get("size").getAsLong() != size) throw new IllegalArgumentException("معرف النقل أُعيد استخدامه بحجم مختلف.");
+        if (old == null && storedBytes + reservedUploadBytes() + size > MAX_STORAGE_BYTES) throw new IllegalArgumentException("امتلأت مساحة الملفات المحددة (10 غيغابايت) على هذا الجهاز.");
         if (!Files.exists(part)) Files.createFile(part);
         long offset = Files.size(part); if (offset > size) { Files.newByteChannel(part, java.nio.file.StandardOpenOption.WRITE, java.nio.file.StandardOpenOption.TRUNCATE_EXISTING).close(); offset = 0; }
         JsonObject meta = copy(input); meta.addProperty("transferId", transferId); meta.addProperty("size", size); meta.addProperty("name", safeRelativeName(string(input, "name", "ملف")));
-        meta.addProperty("senderId", senderId); meta.addProperty("senderClientId", senderClientId); meta.addProperty("offset", offset); uploads.put(transferId, meta); return offset;
+        meta.addProperty("senderId", senderId); meta.addProperty("senderClientId", senderClientId); meta.addProperty("offset", offset);
+        uploads.put(transferId, meta);
+        try { saveUploadSession(meta); } catch (IOException ex) { uploads.remove(transferId, meta); throw ex; }
+        return offset;
     }
     public synchronized long appendChunk(String transferId, long offset, String base64, String senderClientId) throws IOException {
         JsonObject meta = uploads.get(transferId); if (meta == null) throw new IllegalArgumentException("جلسة رفع الملف غير موجودة.");
@@ -301,16 +409,21 @@ public final class RoomStore implements AutoCloseable {
         long current = meta.get("offset").getAsLong(), size = meta.get("size").getAsLong();
         if (bytes.length < 1 || bytes.length > MAX_CHUNK_BYTES || offset != current || current + bytes.length > size) throw new IllegalArgumentException("ترتيب مقاطع الملف غير صحيح.");
         try (var channel = java.nio.channels.FileChannel.open(filesDir.resolve(transferId + ".part"), java.nio.file.StandardOpenOption.WRITE)) {
-            channel.position(current); var buffer = java.nio.ByteBuffer.wrap(bytes); while (buffer.hasRemaining()) channel.write(buffer);
+            channel.position(current); var buffer = java.nio.ByteBuffer.wrap(bytes); while (buffer.hasRemaining()) channel.write(buffer); channel.force(false);
         }
-        meta.addProperty("offset", current + bytes.length); return current + bytes.length;
+        meta.addProperty("offset", current + bytes.length);
+        try { saveUploadSession(meta); } catch (IOException ex) { meta.addProperty("offset", current); throw ex; }
+        return current + bytes.length;
     }
     public synchronized JsonObject completeUpload(String transferId, String senderClientId) throws IOException {
+        JsonObject completed = completedUpload(transferId, senderClientId);
+        if (completed != null) return copy(completed);
         JsonObject meta = uploads.get(transferId);
         if (meta == null || meta.get("offset").getAsLong() != meta.get("size").getAsLong()) throw new IllegalArgumentException("لم يكتمل رفع الملف بعد.");
         if (!senderClientId.equals(string(meta, "senderClientId", ""))) throw new IllegalArgumentException("لا تملك صلاحية إكمال النقل.");
-        long size = meta.get("size").getAsLong(); if (storedBytes + size > MAX_STORAGE_BYTES) throw new IllegalArgumentException("امتلأت مساحة الملفات المحددة (10 غيغابايت) على هذا الجهاز.");
+        long size = meta.get("size").getAsLong();
         Path part = filesDir.resolve(transferId + ".part");
+        if (!Files.isRegularFile(part) || Files.size(part) != size) throw new IllegalArgumentException("حجم الملف المستلم لا يطابق الحجم المعلن.");
         try (var channel = java.nio.channels.FileChannel.open(part, java.nio.file.StandardOpenOption.WRITE)) { channel.force(true); }
         String id = UUID.randomUUID().toString(); Path file = filesDir.resolve(id); Files.move(part, file, StandardCopyOption.REPLACE_EXISTING);
         JsonObject record = new JsonObject(); record.addProperty("id", id); record.addProperty("type", "file"); record.addProperty("name", string(meta, "name", "ملف"));
@@ -318,12 +431,32 @@ public final class RoomStore implements AutoCloseable {
         record.addProperty("senderId", string(meta, "senderId", "")); record.addProperty("senderClientId", senderClientId); record.addProperty("channel", string(meta, "channel", "general"));
         copyField(meta, record, "toId"); copyField(meta, record, "groupId"); record.addProperty("time", System.currentTimeMillis()); record.addProperty("diskName", id);
         record.add("deliveredTo", new JsonArray()); record.add("readBy", new JsonArray());
-        try { addMessage(record); } catch (IOException ex) { Files.move(file, filesDir.resolve(transferId + ".part"), StandardCopyOption.REPLACE_EXISTING); throw ex; }
+        boolean previous, databaseCommitted = false;
+        try {
+            previous = historyDb.getAutoCommit(); historyDb.setAutoCommit(false);
+            try {
+                insertMessage(record);
+                try (PreparedStatement save = historyDb.prepareStatement("INSERT INTO completed_uploads(transfer_id,sender_client_id,record_json,completed_at) VALUES(?,?,?,?)")) {
+                    save.setString(1, transferId); save.setString(2, senderClientId); save.setString(3, GSON.toJson(record)); save.setLong(4, System.currentTimeMillis()); save.executeUpdate();
+                }
+                try (PreparedStatement delete = historyDb.prepareStatement("DELETE FROM upload_sessions WHERE transfer_id=?")) { delete.setString(1, transferId); delete.executeUpdate(); }
+                historyDb.commit(); databaseCommitted = true;
+            } catch (SQLException | RuntimeException ex) {
+                try { historyDb.rollback(); } catch (SQLException rollback) { ex.addSuppressed(rollback); }
+                throw ex;
+            } finally { historyDb.setAutoCommit(previous); }
+        } catch (SQLException ex) {
+            if (!databaseCommitted) Files.move(file, part, StandardCopyOption.REPLACE_EXISTING);
+            throw new IOException("تعذر تسجيل الملف بعد استلامه.", ex);
+        } catch (RuntimeException ex) {
+            if (!databaseCommitted) Files.move(file, part, StandardCopyOption.REPLACE_EXISTING);
+            throw ex;
+        }
         uploads.remove(transferId); storedBytes += size; return copy(record);
     }
     public synchronized void cancelUpload(String transferId, String senderClientId) throws IOException {
         JsonObject meta = uploads.get(transferId); if (meta != null && !senderClientId.equals(string(meta, "senderClientId", ""))) return;
-        uploads.remove(transferId); Files.deleteIfExists(filesDir.resolve(transferId + ".part"));
+        uploads.remove(transferId); Files.deleteIfExists(filesDir.resolve(transferId + ".part")); deleteUploadSession(transferId);
     }
     public synchronized Path filePath(String id) {
         if (id == null || !id.matches("(?i)[0-9a-f-]{36}")) return null;

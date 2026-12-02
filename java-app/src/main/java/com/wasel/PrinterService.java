@@ -13,9 +13,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.util.Iterator;
 import java.util.HexFormat;
 import java.util.Locale;
 import javax.imageio.ImageIO;
+import javax.imageio.ImageReader;
+import javax.imageio.stream.ImageInputStream;
 import javax.print.PrintService;
 import javax.print.PrintServiceLookup;
 import org.apache.pdfbox.Loader;
@@ -26,6 +29,8 @@ import org.apache.pdfbox.rendering.PDFRenderer;
 /** Printing adapter limited to queues installed in Windows and files with explicit safe rendering paths. */
 public final class PrinterService {
     public static final long MAX_JOB_BYTES = 32L * 1024 * 1024;
+    /** Bound decoded raster size before allocating a BufferedImage (roughly <=96 MiB at 4 bytes/pixel). */
+    static final long MAX_PRINT_IMAGE_PIXELS = 24_000_000L;
     private static final int MAX_PDF_PAGES = 200;
     private PrinterService() { }
 
@@ -77,7 +82,7 @@ public final class PrinterService {
     }
 
     private static void printImage(Path file,PrintService service)throws Exception{
-        BufferedImage image=ImageIO.read(file.toFile()); if(image==null)throw new IOException("تعذرت قراءة الصورة للطباعة.");
+        BufferedImage image=readPrintImage(file);
         PrinterJob job=job(service,"واصل صورة");
         job.setPrintable((graphics,format,page)->{
             if(page>0)return Printable.NO_SUCH_PAGE;
@@ -89,6 +94,24 @@ public final class PrinterService {
                 g.scale(width/(double)image.getWidth(),height/(double)image.getHeight());g.drawImage(image,0,0,null);return Printable.PAGE_EXISTS;
             }finally{g.dispose();}
         });job.print();
+    }
+
+    static BufferedImage readPrintImage(Path file) throws IOException {
+        try (ImageInputStream input = ImageIO.createImageInputStream(file.toFile())) {
+            if (input == null) throw new IOException("تعذرت قراءة الصورة للطباعة.");
+            Iterator<ImageReader> readers = ImageIO.getImageReaders(input);
+            if (!readers.hasNext()) throw new IOException("صيغة الصورة غير مدعومة للطباعة.");
+            ImageReader reader = readers.next();
+            try {
+                reader.setInput(input, true, true);
+                int width = reader.getWidth(0), height = reader.getHeight(0);
+                if (width < 1 || height < 1 || (long) width * height > MAX_PRINT_IMAGE_PIXELS)
+                    throw new IOException("أبعاد الصورة تتجاوز حد الطباعة الآمن (24 مليون بكسل).");
+                BufferedImage image = reader.read(0);
+                if (image == null) throw new IOException("تعذرت قراءة الصورة للطباعة.");
+                return image;
+            } finally { reader.dispose(); }
+        }
     }
 
     private static void printHtml(String html,PrintService service)throws Exception{

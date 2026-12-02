@@ -24,8 +24,9 @@ let appSettings = { networkInterface: 'auto', discoveryIntervalMs: 1800, autoCon
 let discoveredRoom = null, networkSettingsView = null;
 let printerView = null;
 let contacts = [], groups = [], currentChat = windowInfo.role === 'workspace' && windowInfo.targetId && windowInfo.targetId !== 'general' ? `user:${windowInfo.targetId}` : 'general', allMessages = (() => { try { const saved = JSON.parse(localStorage.getItem('wasel-p2p-history') || '[]'); return Array.isArray(saved) ? saved.slice(-500) : []; } catch (_) { return []; } })(), searchTerm = '';
+const MESSAGE_LOOKUP_CACHE_LIMIT = 1500;
 const messageById = new Map(allMessages.filter(message => message?.id).map(message => [message.id, message]));
-const messageSockets = new Map(), historyCursors = new Map(), requestedChatHistory = new WeakMap();
+const historyCursors = new Map(), requestedChatHistory = new WeakMap();
 let historyViewEnd = null, olderHistoryRequest = null, historyCacheTimer = null;
 let acceptingCall = false, startingCall = false, callTransport = null, callPeerId = null, callOwnerId = null, activeCallId = null;
 const peers = new Map();
@@ -122,6 +123,18 @@ function addMessage(message, target = $('messages')) {
   row.dataset.messageId = message.id || '';
   target.append(row);
 }
+function rememberMessage(message) {
+  if (!message?.id) return;
+  messageById.delete(message.id); messageById.set(message.id, message);
+  while (messageById.size > MESSAGE_LOOKUP_CACHE_LIMIT) messageById.delete(messageById.keys().next().value);
+}
+function lookupMessage(id) {
+  const cached = messageById.get(id);
+  if (cached) { rememberMessage(cached); return cached; }
+  const found = allMessages.find(message => message?.id === id);
+  if (found) rememberMessage(found);
+  return found || null;
+}
 function showFilePreview(message) {
   const dialog = $('fileViewer'), body = $('fileViewerBody'), mime = String(message.mime || '').toLowerCase();
   const url = `${fileUrl(message.id, message)}?preview=1`;
@@ -142,16 +155,16 @@ function showFilePreview(message) {
 }
 $('messages').addEventListener('click', event => {
   const printButton = event.target.closest('[data-print-id]');
-  if (printButton) { const message = messageById.get(printButton.dataset.printId); if (message?.type === 'file') requestRemotePrint(message).catch(error => toast(error.message)); return; }
+  if (printButton) { const message = lookupMessage(printButton.dataset.printId); if (message?.type === 'file') requestRemotePrint(message).catch(error => toast(error.message)); return; }
   const thumbnail = event.target.closest('.image-preview');
   if (thumbnail) {
-    const message = messageById.get(thumbnail.closest('.message')?.dataset.messageId);
+  const message = lookupMessage(thumbnail.closest('.message')?.dataset.messageId);
     if (message?.type === 'file') showFilePreview(message);
     return;
   }
   const button = event.target.closest('[data-preview-id]');
   if (!button) return;
-  const message = messageById.get(button.dataset.previewId);
+  const message = lookupMessage(button.dataset.previewId);
   if (message?.type === 'file') showFilePreview(message);
 });
 $('closeFileViewer').onclick = () => $('fileViewer').close();
@@ -177,7 +190,7 @@ function mergeMessages(messages) {
     if (!message?.id) continue;
     const old = messageById.get(message.id);
     if (old) Object.assign(old, message);
-    else { messageById.set(message.id, message); fresh.push(message); }
+    else { rememberMessage(message); fresh.push(message); }
   }
   const compare = (a, b) => (a.time || 0) - (b.time || 0) || String(a.id).localeCompare(String(b.id));
   if (fresh.length) {
@@ -213,6 +226,10 @@ function historyCursor(source, chat) {
   if (!state) { state = { beforeTime: Number.MAX_SAFE_INTEGER, beforeId: '\uffff', hasMore: true, loading: false }; byChat.set(chat, state); }
   return state;
 }
+function forgetHistorySource(source) {
+  historyCursors.delete(source); requestedChatHistory.delete(source);
+  if (olderHistoryRequest?.pending.delete(source)) finishOlderHistory();
+}
 function setHistoryCursor(source, chat, messages) {
   const cursor = historyCursor(source, chat);
   const first = messages?.[0];
@@ -224,7 +241,6 @@ function setHistoryCursor(source, chat, messages) {
 function routeHistoryMessages(messages, source) {
   const owner = [...peerSockets.values()].find(item => item.socket === source)?.info;
   return (messages || []).map(message => {
-    if (message.id) messageSockets.set(message.id, source);
     return message.type === 'file' ? { ...message, fileHost: owner?.address || (source === localPeerSocket ? '127.0.0.1' : currentHost?.address || '127.0.0.1'), filePort: owner?.filePort || currentHost?.filePort || 43822 } : message;
   });
 }
@@ -308,7 +324,7 @@ function markVisibleRead(messages) {
   const pending = new Map();
   for (const message of messages) {
     if (message.senderClientId === clientId || message.channel === 'general' || message.channel === 'broadcast' || (message.readBy || []).includes(clientId)) continue;
-    const source = messageSockets.get(message.id) || (connectionMode === 'direct' ? null : socket);
+    const source = connectionMode === 'direct' ? peerSockets.get(message.senderClientId)?.socket : socket;
     if (!source?.connected) continue;
     message.readBy ||= []; message.readBy.push(clientId);
     if (!pending.has(source)) pending.set(source, []);
@@ -450,6 +466,12 @@ function selectChat(chat) {
   renderChatOptions(); renderMessages(); requestChatHistory(chat);
 }
 const recentSystemSounds = new Map();
+function rememberSystemSound(key, now) {
+  for (const [seen, time] of recentSystemSounds) if (now - time > 5 * 60 * 1000) recentSystemSounds.delete(seen);
+  recentSystemSounds.delete(key);
+  while (recentSystemSounds.size >= 128) recentSystemSounds.delete(recentSystemSounds.keys().next().value);
+  recentSystemSounds.set(key, now);
+}
 function handleEvent(event, data, source = socket) {
   switch (event) {
     case 'connect':
@@ -494,19 +516,17 @@ function handleEvent(event, data, source = socket) {
       if (/انضم|غادر/.test(data?.text || '')) {
         const key = data.text, now = Date.now(), previous = recentSystemSounds.get(key) || 0;
         if (windowInfo.role === 'monitor' && now - previous > 1500) playNotification(/انضم/.test(data.text) ? 'join' : 'leave');
-        recentSystemSounds.set(key, now);
+        if (windowInfo.role === 'monitor') rememberSystemSound(key, now);
       }
       break;
     }
     case 'chat-message': {
-      if (data?.id) messageSockets.set(data.id, source);
       mergeMessages([data]);
       if (windowInfo.role === 'monitor' && data?.senderClientId !== clientId) playNotification('message');
       if (messageBelongsFor(data, currentChat) && historyViewEnd == null) renderMessages();
       break;
     }
     case 'file-message': {
-      if (data?.id) messageSockets.set(data.id, source);
       const fromPeer = [...peerSockets.values()].find(item => item.socket === source)?.info;
       const file = { type: 'file', ...data };
       if (windowInfo.role === 'monitor' && data?.senderClientId !== clientId) playNotification('message');
@@ -517,6 +537,8 @@ function handleEvent(event, data, source = socket) {
     }
     case 'message-receipt': {
       const ids = Array.isArray(data.ids) ? data.ids : [data.id];
+      const missing = new Set(ids.filter(id => id && !messageById.has(id)));
+      if (missing.size) for (const message of allMessages) if (missing.delete(message.id)) rememberMessage(message);
       for (const id of ids) {
         const message = messageById.get(id); if (!message) continue;
         const key = data.kind === 'read' ? 'readBy' : 'deliveredTo'; message[key] ||= [];
@@ -540,12 +562,12 @@ function connect(address, port, filePort = 43822, announce = true) {
   if (announce) appChannel.postMessage({ type: 'connect-host', address, port, filePort, from: windowInfo.id });
   $('connectionText').textContent = `الاتصال بـ ${address}…`;
   if (!window.io) { connecting = false; return toast('ملف الاتصال المحلي غير متوفر؛ أعد تثبيت التطبيق.'); }
-  socket?.disconnect();
-  socket = window.io(`http://${address}:${port}`, { transports: ['websocket', 'polling'], timeout: 5000, reconnection: true });
+  if (socket) { const previous = socket; forgetHistorySource(previous); previous.disconnect(); }
+  const transport = socket = window.io(`http://${address}:${port}`, { transports: ['websocket', 'polling'], timeout: 5000, reconnection: true });
   for (const event of ['connect', 'connect_error', 'disconnect', 'identity', 'history', 'history-chat-page', 'history-older', 'members', 'contacts', 'groups', 'system-message', 'chat-message', 'file-message', 'message-receipt', 'signal', 'notice', 'print-list-request', 'print-printers', 'print-offer', 'print-result']) {
-    socket.on(event, data => {
-      if (event === 'connect') { socket.emit('join', { name: myName, clientId, windowId: windowInfo.id, windowRole: windowInfo.role }); handleEvent(event, { id: socket.id }); requestSourceChatHistory(socket, currentChat); }
-      else handleEvent(event, data);
+    transport.on(event, data => {
+      if (event === 'connect') { transport.emit('join', { name: myName, clientId, windowId: windowInfo.id, windowRole: windowInfo.role }); handleEvent(event, { id: transport.id }, transport); requestSourceChatHistory(transport, currentChat); }
+      else { if (event === 'disconnect') forgetHistorySource(transport); handleEvent(event, data, transport); }
     });
   }
 }
@@ -557,6 +579,7 @@ function bindPeerSocket(peerSocket, peer = null, local = false) {
     else refreshPeerContacts();
   });
   peerSocket.on('disconnect', () => {
+    forgetHistorySource(peerSocket);
     if (local) handleEvent('disconnect', {}, peerSocket);
     else refreshPeerContacts();
   });
@@ -587,7 +610,7 @@ function connectPeer(peer) {
   if (previous?.socket.connected) return;
   if (previous && previous.info.address === peer.address && previous.socket.active) return;
   if (previous && Date.now() - (previous.attemptedAt || 0) < 5000) return;
-  if (previous) { previous.socket.disconnect(); peerSockets.delete(peer.clientId); }
+  if (previous) { forgetHistorySource(previous.socket); previous.socket.disconnect(); peerSockets.delete(peer.clientId); }
   const peerSocket = window.io(`http://${peer.address}:${peer.port || 43823}`, { transports: ['websocket', 'polling'], timeout: 5000, reconnection: true });
   peerSockets.set(peer.clientId, { socket: peerSocket, info: peer, remoteSessionId: null, attemptedAt: Date.now() });
   bindPeerSocket(peerSocket, peer, false);
@@ -616,9 +639,9 @@ async function startPeerMode() {
 }
 async function stopPeerMode() {
   p2pActive = false;
-  for (const item of peerSockets.values()) item.socket.disconnect();
+  for (const item of peerSockets.values()) { forgetHistorySource(item.socket); item.socket.disconnect(); }
   peerSockets.clear();
-  if (localPeerSocket) { const old = localPeerSocket; old.disconnect(); if (socket === old) socket = null; localPeerSocket = null; }
+  if (localPeerSocket) { const old = localPeerSocket; forgetHistorySource(old); old.disconnect(); if (socket === old) socket = null; localPeerSocket = null; }
   try { await window.wasel.stopPeer(); } catch (_) { }
 }
 async function setConnectionMode(mode, announce = true) {
@@ -675,10 +698,12 @@ setInterval(() => {
   for (const [id, peer] of discoveredPeers) if (Date.now() - (peer.lastSeen || 0) > ttl) {
     const item = peerSockets.get(id);
     if (item?.socket.connected) { peer.lastSeen = Date.now(); continue; }
-    item?.socket.disconnect(); peerSockets.delete(id); discoveredPeers.delete(id); changed = true;
+    if (item?.socket) { forgetHistorySource(item.socket); item.socket.disconnect(); }
+    peerSockets.delete(id); discoveredPeers.delete(id); changed = true;
     if (callPeerId === item?.remoteSessionId) closeCall(false);
   }
   if (changed && connectionMode === 'direct') refreshPeerContacts();
+  if (windowInfo.role === 'monitor' && Date.now() - printerDirectoryLastRefresh >= 15000) refreshSharedPrinterDirectory();
 }, 5000);
 window.wasel.onRoomStarted(data => {
   hostMode = true;

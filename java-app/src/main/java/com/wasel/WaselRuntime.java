@@ -156,20 +156,37 @@ public final class WaselRuntime implements AutoCloseable {
         String encodedName=exchange.getRequestHeaders().getFirst("X-Wasel-Filename");
         if (senderId==null || printerId==null || encodedName==null || !settings.sharePrinters || !settings.sharedPrinterIds.contains(printerId)
                 || !printPermissions.allowed(senderId,printerId)) { json(exchange,403,error("لا يوجد إذن طباعة نشط لهذا المرسل والطابعة.")); return; }
-        byte[] data=exchange.getRequestBody().readNBytes(32*1024*1024+1);
-        if (data.length<1 || data.length>32*1024*1024) { json(exchange,413,error("حجم مهمة الطباعة يتجاوز الحد 32 ميغابايت.")); return; }
         String name;
         try { name=java.net.URLDecoder.decode(encodedName,StandardCharsets.UTF_8).replaceAll("[\\r\\n\\u0000/\\\\]","_"); }
         catch (Exception ex) { json(exchange,400,error("اسم ملف الطباعة غير صالح.")); return; }
         if(!printSlots.tryAcquire()){json(exchange,429,error("توجد مهمتا طباعة قيد التنفيذ؛ حاول مجدداً بعد اكتمالهما."));return;}
-        Path temp=null;
+        Path temp=null; boolean submitted=false;
         try {
             Path printDir=dataRoot.resolve("print-queue"); Files.createDirectories(printDir); Path jobFile=Files.createTempFile(printDir,"job-",".tmp"); temp=jobFile;
-            Files.write(jobFile,data); String status=CompletableFuture.supplyAsync(()->{try{return PrinterService.submit(jobFile,name,printerId);}catch(Exception ex){throw new java.util.concurrent.CompletionException(ex);}},printExecutor).get(); JsonObject result=new JsonObject(); result.addProperty("ok",true); result.addProperty("status",status); json(exchange,200,result);
-            queueNotice("طباعة «"+name+"»: "+status);
-        } catch (Exception ex) { Throwable cause=ex instanceof java.util.concurrent.ExecutionException&&ex.getCause()!=null?ex.getCause():ex; json(exchange,422,error(cause.getMessage()==null?"تعذرت طباعة الملف.":cause.getMessage())); }
-        finally { try { if(temp!=null)Files.deleteIfExists(temp); } finally { printSlots.release(); } }
+            long length=copyPrintBody(exchange.getRequestBody(),jobFile);
+            if(length<1){json(exchange,400,error("ملف الطباعة فارغ."));return;}
+            try {
+                printExecutor.execute(()->{
+                    try { String status=PrinterService.submit(jobFile,name,printerId); queueNotice("طباعة «"+name+"»: "+status); }
+                    catch(Exception ex){queueNotice("تعذرت طباعة «"+name+"»: "+(ex.getMessage()==null?"تحقق من الطابعة.":ex.getMessage()));}
+                    finally {try{Files.deleteIfExists(jobFile);}catch(IOException ignored){} printSlots.release();}
+                });
+                submitted=true;
+            } catch(java.util.concurrent.RejectedExecutionException ex) { json(exchange,429,error("طابور الطباعة ممتلئ؛ حاول مجدداً بعد قليل.")); return; }
+            JsonObject result=new JsonObject(); result.addProperty("ok",true); result.addProperty("status","قُبلت المهمة وأُضيفت إلى طابور Windows؛ لا يؤكد هذا اكتمال الطباعة بعد."); json(exchange,202,result);
+        } catch(PrintPayloadTooLargeException ex) { json(exchange,413,error("حجم مهمة الطباعة يتجاوز الحد 32 ميغابايت.")); }
+        catch (Exception ex) { json(exchange,422,error(ex.getMessage()==null?"تعذرت إضافة المهمة إلى طابور الطباعة.":ex.getMessage())); }
+        finally { if(!submitted){try { if(temp!=null)Files.deleteIfExists(temp); } finally { printSlots.release(); }} }
     }
+
+    private static long copyPrintBody(java.io.InputStream input,Path target)throws IOException{
+        long total=0;byte[] buffer=new byte[64*1024];
+        try(java.io.InputStream source=input;var output=Files.newOutputStream(target)){
+            int count;while((count=source.read(buffer))!=-1){if(total+count>32L*1024*1024)throw new PrintPayloadTooLargeException();output.write(buffer,0,count);total+=count;}
+        }
+        return total;
+    }
+    private static final class PrintPayloadTooLargeException extends IOException { }
 
     public static Path resolveDataRoot() {
         String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);

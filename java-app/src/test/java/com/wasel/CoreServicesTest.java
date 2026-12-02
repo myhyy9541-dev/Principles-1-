@@ -157,6 +157,50 @@ class CoreServicesTest {
         store.cancelUpload(maximumTransfer, sender);
     }
 
+    @Test void uploadResumesAfterRestartAndCompletionIsIdempotent() throws Exception {
+        Path root = temp.resolve("resumable-room"); String sender = "client_resume_sender_0001";
+        String transfer = UUID.randomUUID().toString(); byte[] bytes = "resumable-transfer-payload".getBytes(StandardCharsets.UTF_8);
+        int split = 9;
+        JsonObject meta = new JsonObject(); meta.addProperty("transferId", transfer); meta.addProperty("name", "resume.txt");
+        meta.addProperty("mime", "text/plain"); meta.addProperty("size", bytes.length); meta.addProperty("channel", "general");
+        RoomStore first = openStore(root); assertEquals(0, first.beginUpload(meta, "first-socket", sender));
+        first.appendChunk(transfer, 0, Base64.getEncoder().encodeToString(java.util.Arrays.copyOfRange(bytes, 0, split)), sender);
+        first.close();
+
+        RoomStore resumed = openStore(root);
+        assertEquals(split, resumed.beginUpload(meta, "new-socket", sender));
+        resumed.appendChunk(transfer, split, Base64.getEncoder().encodeToString(java.util.Arrays.copyOfRange(bytes, split, bytes.length)), sender);
+        JsonObject completed = resumed.completeUpload(transfer, sender);
+        assertEquals(completed.get("id"), resumed.completeUpload(transfer, sender).get("id"));
+        assertEquals(1, resumed.historyFor(sender).size());
+
+        resumed.close(); RoomStore reopened = openStore(root);
+        assertEquals(bytes.length, reopened.beginUpload(meta, "retry-socket", sender));
+        assertEquals(completed.get("id"), reopened.completeUpload(transfer, sender).get("id"));
+        assertEquals(1, reopened.historyFor(sender).size());
+        assertArrayEquals(bytes, java.nio.file.Files.readAllBytes(reopened.filePath(completed.get("id").getAsString())));
+    }
+
+    @Test void storageQuotaCountsActiveReservationsAndStartupDeletesOrphans() throws Exception {
+        Path root = temp.resolve("quota-room"); java.nio.file.Files.createDirectories(root.resolve("files"));
+        String orphanPart = UUID.randomUUID().toString(), orphanFile = UUID.randomUUID().toString();
+        java.nio.file.Files.writeString(root.resolve("files").resolve(orphanPart + ".part"), "orphan");
+        java.nio.file.Files.writeString(root.resolve("files").resolve(orphanFile), "orphan");
+        RoomStore store = openStore(root);
+        assertFalse(java.nio.file.Files.exists(root.resolve("files").resolve(orphanPart + ".part")));
+        assertFalse(java.nio.file.Files.exists(root.resolve("files").resolve(orphanFile)));
+
+        String sender = "client_quota_sender_0001"; List<String> transfers = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            String id = UUID.randomUUID().toString(); transfers.add(id); JsonObject meta = new JsonObject();
+            meta.addProperty("transferId", id); meta.addProperty("name", "reserved-" + i + ".bin"); meta.addProperty("size", RoomStore.MAX_FILE_BYTES);
+            assertEquals(0, store.beginUpload(meta, "quota-socket", sender));
+        }
+        JsonObject extra = new JsonObject(); extra.addProperty("transferId", UUID.randomUUID().toString()); extra.addProperty("name", "over-quota.bin"); extra.addProperty("size", 1);
+        assertThrows(IllegalArgumentException.class, () -> store.beginUpload(extra, "quota-socket", sender));
+        for (String id : transfers) store.cancelUpload(id, sender);
+    }
+
     @Test void oldMessagesWithoutChannelAreMigratedToGeneral() throws Exception {
         Path root = temp.resolve("room"); java.nio.file.Files.createDirectories(root);
         java.nio.file.Files.writeString(root.resolve("history.json"), "[{\"id\":\"old\",\"type\":\"text\",\"text\":\"قديم\"}]");
