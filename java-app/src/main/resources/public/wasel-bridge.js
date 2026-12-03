@@ -21,6 +21,7 @@
     startRoom: () => request('/api/start-room', { method: 'POST' }),
     startPeer: (clientId, name) => post('/api/start-peer', { clientId, name }),
     stopPeer: () => request('/api/stop-peer', { method: 'POST' }),
+    updateProtocolProfile: profile => post('/api/protocol-profile', profile),
     lanInfo: () => request('/api/lan-info'),
     getSettings: () => request('/api/settings'),
     saveSettings: settings => post('/api/settings', { settings }),
@@ -43,6 +44,7 @@
     unregisterWindow: () => post('/api/window', { action: 'unregister', windowId: windowInfo.id }),
     onRoomFound: fn => { const list = callbacks.get('room-found') || []; list.push(fn); callbacks.set('room-found', list); },
     onPeerFound: fn => { const list = callbacks.get('peer-found') || []; list.push(fn); callbacks.set('peer-found', list); },
+    onPresenceFound: fn => { const list = callbacks.get('presence-found') || []; list.push(fn); callbacks.set('presence-found', list); },
     onRoomStarted: fn => { const list = callbacks.get('room-started') || []; list.push(fn); callbacks.set('room-started', list); },
     onNotice: fn => { const list = callbacks.get('notice') || []; list.push(fn); callbacks.set('notice', list); },
     onSettingsUpdated: fn => { const list = callbacks.get('settings-updated') || []; list.push(fn); callbacks.set('settings-updated', list); }

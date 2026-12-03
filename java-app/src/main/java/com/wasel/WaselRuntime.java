@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -38,6 +39,7 @@ public final class WaselRuntime implements AutoCloseable {
     private final ConcurrentHashMap<String, ConcurrentLinkedQueue<JsonObject>> eventQueues = new ConcurrentHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final ExecutorService printExecutor = Executors.newFixedThreadPool(2, r -> { Thread t=new Thread(r,"wasel-printer-worker");t.setDaemon(true);return t; });
+    private final ScheduledExecutorService messageCleanup = Executors.newSingleThreadScheduledExecutor(r -> { Thread t=new Thread(r,"wasel-message-ttl");t.setDaemon(true);return t; });
     private final Semaphore printSlots = new Semaphore(2);
     private SettingsStore.Settings settings;
     private final RoomStore store;
@@ -55,8 +57,12 @@ public final class WaselRuntime implements AutoCloseable {
         migrateLegacyRoom(dataRoot);
         settings = SettingsStore.load(settingsPath, SettingsStore.adapters());
         store = new RoomStore(dataRoot.resolve("wasel-room"));
+        messageCleanup.scheduleWithFixedDelay(() -> {
+            try { store.cleanupExpiredDirectMessages(System.currentTimeMillis() - 24L * 60 * 60 * 1000); }
+            catch (IOException ex) { System.err.println("Wasel private-message cleanup: " + ex.getMessage()); }
+        }, 5, 5, TimeUnit.MINUTES);
         try { AutoStart.sync(settings.openAtLogin); } catch (Exception ex) { queueNotice("تعذر تطبيق بدء Windows التلقائي: " + ex.getMessage()); }
-        discovery = new LanDiscovery(InetAddress.getLocalHost().getHostName(), settings, this::onRoomFound, this::onPeerFound);
+        discovery = new LanDiscovery(InetAddress.getLocalHost().getHostName(), settings, this::onRoomFound, this::onPeerFound, this::onPresenceFound);
         uiServer = HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), UI_PORT), 16);
         uiServer.createContext("/api/lan-info", this::handleLanInfo);
         uiServer.createContext("/api/settings", this::handleSettings);
@@ -68,6 +74,7 @@ public final class WaselRuntime implements AutoCloseable {
         uiServer.createContext("/api/start-room", this::handleStartRoom);
         uiServer.createContext("/api/start-peer", this::handleStartPeer);
         uiServer.createContext("/api/stop-peer", this::handleStopPeer);
+        uiServer.createContext("/api/protocol-profile", this::handleProtocolProfile);
         uiServer.createContext("/api/events", this::handleEvents);
         uiServer.createContext("/", this::handleStatic);
         uiServer.setExecutor(Executors.newFixedThreadPool(4, r -> { Thread t = new Thread(r, "wasel-local-http"); t.setDaemon(true); return t; }));
@@ -97,8 +104,8 @@ public final class WaselRuntime implements AutoCloseable {
                 eventQueues.remove(windowId);
                 JsonObject response = new JsonObject(); response.addProperty("ok",true); response.addProperty("windowId",windowId); json(exchange,200,response); return;
             }
-            if ("open".equals(action) && !List.of("workspace","call").contains(view)) { reply(exchange,400,"نوع النافذة غير مدعوم."); return; }
-            if ("open".equals(action) && "workspace".equals(view)) {
+            if ("open".equals(action) && !List.of("workspace","private","call").contains(view)) { reply(exchange,400,"نوع النافذة غير مدعوم."); return; }
+            if ("open".equals(action) && ("workspace".equals(view) || "private".equals(view))) {
                 String target = request.has("targetId") ? request.get("targetId").getAsString() : "";
                 if (!"general".equals(target) && !target.matches("[A-Za-z0-9_-]{16,80}")) { reply(exchange,400,"معرّف المستخدم غير صالح."); return; }
                 String name = request.has("targetName") ? request.get("targetName").getAsString() : "مستخدم";
@@ -222,6 +229,7 @@ public final class WaselRuntime implements AutoCloseable {
 
     private void onRoomFound(JsonObject room) { event("room-found", room); }
     private void onPeerFound(JsonObject peer) { event("peer-found", peer); }
+    private void onPresenceFound(JsonObject presence) { event("presence-found", presence); }
     private void event(String type, Object data) {
         JsonObject item = new JsonObject(); item.addProperty("type", type); item.add("data", GSON.toJsonTree(data));
         if (eventQueues.isEmpty()) eventQueues.computeIfAbsent("monitor", ignored -> new ConcurrentLinkedQueue<>());
@@ -254,7 +262,7 @@ public final class WaselRuntime implements AutoCloseable {
 
     private JsonObject settingsView() {
         JsonObject out=new JsonObject(); out.add("settings",SettingsStore.toJson(settings)); out.add("adapters",GSON.toJsonTree(SettingsStore.adapters()));
-        out.addProperty("hostname",safeHost()); out.addProperty("appVersion","0.9.2"); out.addProperty("platform",System.getProperty("os.name")); return out;
+        out.addProperty("hostname",safeHost()); out.addProperty("appVersion","0.9.4"); out.addProperty("platform",System.getProperty("os.name")); return out;
     }
 
     private synchronized void handleStartPeer(HttpExchange exchange) throws IOException {
@@ -288,6 +296,20 @@ public final class WaselRuntime implements AutoCloseable {
         if (peerServer != null) { peerServer.close(); peerServer = null; }
         if (roomServer == null && fileServer != null) { fileServer.close(); fileServer = null; }
         JsonObject result = new JsonObject(); result.addProperty("ok",true); json(exchange,200,result);
+    }
+
+    private void handleProtocolProfile(HttpExchange exchange) throws IOException {
+        if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) { reply(exchange,405,"الطلب غير مدعوم."); return; }
+        try {
+            JsonObject request=JsonParser.parseString(new String(exchange.getRequestBody().readNBytes(16*1024),StandardCharsets.UTF_8)).getAsJsonObject();
+            String clientId=request.has("clientId")?request.get("clientId").getAsString():"";
+            String name=request.has("name")?request.get("name").getAsString():"مستخدم";
+            String mode=request.has("mode")?request.get("mode").getAsString():"";
+            if(!clientId.matches("[A-Za-z0-9_-]{16,80}") || !("direct".equals(mode)||"host".equals(mode))) throw new IllegalArgumentException("ملف البروتوكول غير صالح.");
+            name=name.replaceAll("[\\r\\n\\u0000]"," ").strip();if(name.isBlank())name="مستخدم";name=name.substring(0,Math.min(40,name.length()));
+            discovery.setProtocolProfile(clientId,name,mode);
+            JsonObject result=new JsonObject();result.addProperty("ok",true);json(exchange,200,result);
+        } catch(Exception ex) { json(exchange,400,error(ex.getMessage()==null?"تعذر تحديث إعلان الحضور.":ex.getMessage())); }
     }
 
     private synchronized void handleStartRoom(HttpExchange exchange) throws IOException {
@@ -339,5 +361,5 @@ public final class WaselRuntime implements AutoCloseable {
     private static void json(HttpExchange exchange,int status,JsonElement data)throws IOException{byte[] body=GSON.toJson(data).getBytes(StandardCharsets.UTF_8);exchange.getResponseHeaders().set("Content-Type","application/json; charset=utf-8");exchange.getResponseHeaders().set("X-Content-Type-Options","nosniff");exchange.getResponseHeaders().set("Cache-Control","no-store");exchange.sendResponseHeaders(status,body.length);try(var output=exchange.getResponseBody()){output.write(body);}}
     private static void reply(HttpExchange exchange,int status,String text)throws IOException{json(exchange,status,error(text));}
 
-    @Override public synchronized void close(){if(!closed.compareAndSet(false,true))return;printExecutor.shutdownNow();discovery.setHosting(false);discovery.setPeerProfile("","",false);if(roomServer!=null)roomServer.close();if(peerServer!=null)peerServer.close();if(fileServer!=null)fileServer.close();discovery.close();if(uiServer!=null)uiServer.stop(1);store.close();}
+    @Override public synchronized void close(){if(!closed.compareAndSet(false,true))return;messageCleanup.shutdownNow();printExecutor.shutdownNow();discovery.setHosting(false);discovery.setPeerProfile("","",false);if(roomServer!=null)roomServer.close();if(peerServer!=null)peerServer.close();if(fileServer!=null)fileServer.close();discovery.close();if(uiServer!=null)uiServer.stop(1);store.close();}
 }

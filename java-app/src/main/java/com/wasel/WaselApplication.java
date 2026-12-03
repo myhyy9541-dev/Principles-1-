@@ -113,7 +113,7 @@ public final class WaselApplication {
     }
 
     private ManagedWindow createBrowserWindow(String role, String id, String targetId, String targetName, boolean visible) {
-        String key = "monitor".equals(role) ? "monitor" : "call".equals(role) ? "call" : "workspace:" + targetId;
+        String key = "monitor".equals(role) ? "monitor" : "call".equals(role) ? "call" : ("private".equals(role) ? "private:" : "workspace:") + targetId;
         String url = runtime.startUrl() + "?view=" + encode(role) + "&windowId=" + encode(id);
         if (!targetId.isBlank()) url += "&targetId=" + encode(targetId) + "&targetName=" + encode(targetName);
         final String pageUrl = url;
@@ -121,8 +121,8 @@ public final class WaselApplication {
         JFrame nextFrame = new JFrame("monitor".equals(role) ? "واصل - المتابعة" : "call".equals(role) ? "واصل - المكالمة" : "واصل - " + targetName);
         nextFrame.setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
         nextFrame.add(nextBrowser.getUIComponent());
-        Dimension minimum = "monitor".equals(role) ? new Dimension(300, 500) : new Dimension(760, 560);
-        Dimension size = "monitor".equals(role) ? new Dimension(340, 690) : "call".equals(role) ? new Dimension(1100, 760) : new Dimension(1100, 760);
+        Dimension minimum = "monitor".equals(role) ? new Dimension(300, 500) : "private".equals(role) ? new Dimension(380, 500) : new Dimension(760, 560);
+        Dimension size = "monitor".equals(role) ? new Dimension(340, 690) : "private".equals(role) ? new Dimension(480, 720) : new Dimension(1100, 760);
         nextFrame.setMinimumSize(minimum); nextFrame.setSize(size); nextFrame.setLocationRelativeTo(null);
         ManagedWindow managed = new ManagedWindow(id, key, role, nextBrowser, nextFrame);
         windows.put(id, managed); keyedWindows.put(key, id);
@@ -161,11 +161,11 @@ public final class WaselApplication {
                     }
                     String targetId = request.get("targetId").getAsString();
                     String targetName = request.has("targetName") ? request.get("targetName").getAsString() : "مستخدم";
-                    String key = "workspace:" + targetId;
+                    String key = ("private".equals(view) ? "private:" : "workspace:") + targetId;
                     String existingId = keyedWindows.get(key);
                     ManagedWindow existing = existingId == null ? null : windows.get(existingId);
                     if (existing != null) { existing.frame.setVisible(true); existing.frame.toFront(); result.complete(existing.id); return; }
-                    result.complete(createBrowserWindow("workspace", UUID.randomUUID().toString().replace("-", ""), targetId, targetName, true).id);
+                    result.complete(createBrowserWindow(view, UUID.randomUUID().toString().replace("-", ""), targetId, targetName, true).id);
                     return;
                 }
                 String id = request.has("windowId") ? request.get("windowId").getAsString() : "";
@@ -277,7 +277,17 @@ public final class WaselApplication {
                 });
                 return true;
             }
-            @Override public void onDownloadUpdated(CefBrowser source, CefDownloadItem item, CefDownloadItemCallback callback) { }
+            @Override public void onDownloadUpdated(CefBrowser source, CefDownloadItem item, CefDownloadItemCallback callback) {
+                if (!item.isValid()) return;
+                boolean complete = item.isComplete();
+                if (!complete && item.isInProgress()) return;
+                java.util.regex.Matcher match = java.util.regex.Pattern.compile("/api/files/([0-9a-fA-F-]{36})(?:\\?|$)").matcher(item.getURL());
+                if (!match.find()) return;
+                String fileId = match.group(1);
+                SwingUtilities.invokeLater(() -> source.executeJavaScript(
+                        "window.onWaselAutoSaveResult && window.onWaselAutoSaveResult('" + fileId + "', " + complete + ")",
+                        source.getURL(), 0));
+            }
         });
     }
 

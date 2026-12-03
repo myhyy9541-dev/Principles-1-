@@ -23,9 +23,11 @@ public final class LanDiscovery implements AutoCloseable {
     public static final int PEER_PORT = 43823;
     public static final String PROTOCOL = "wasel-lan-java-v1";
     public static final String PEER_PROTOCOL = "wasel-lan-p2p-v1";
+    public static final String PRESENCE_PROTOCOL = "wasel-lan-presence-v1";
     private static final Gson GSON = new Gson();
     private final Consumer<JsonObject> roomFound;
     private final Consumer<JsonObject> peerFound;
+    private final Consumer<JsonObject> presenceFound;
     private final String hostname;
     private final AtomicBoolean closed = new AtomicBoolean();
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> { Thread t = new Thread(r, "wasel-discovery-sender"); t.setDaemon(true); return t; });
@@ -34,6 +36,9 @@ public final class LanDiscovery implements AutoCloseable {
     private volatile boolean peerEnabled;
     private volatile String peerClientId = "";
     private volatile String peerName = "";
+    private volatile String presenceClientId = "";
+    private volatile String presenceName = "";
+    private volatile String presenceMode = "direct";
     private volatile DatagramSocket socket;
     private volatile List<BroadcastSender> broadcastSenders = List.of();
     private volatile Thread listenerThread;
@@ -44,7 +49,10 @@ public final class LanDiscovery implements AutoCloseable {
     private record BroadcastSender(DatagramSocket socket, String broadcastAddress) { }
 
     public LanDiscovery(String hostname, SettingsStore.Settings initial, Consumer<JsonObject> roomFound, Consumer<JsonObject> peerFound) {
-        this.hostname = hostname; this.settings = initial; this.roomFound = roomFound; this.peerFound = peerFound;
+        this(hostname, initial, roomFound, peerFound, ignored -> { });
+    }
+    public LanDiscovery(String hostname, SettingsStore.Settings initial, Consumer<JsonObject> roomFound, Consumer<JsonObject> peerFound, Consumer<JsonObject> presenceFound) {
+        this.hostname = hostname; this.settings = initial; this.roomFound = roomFound; this.peerFound = peerFound; this.presenceFound = presenceFound;
         startSocket(); restartAnnouncements();
     }
 
@@ -57,6 +65,12 @@ public final class LanDiscovery implements AutoCloseable {
         peerName = name == null ? "" : name;
         peerEnabled = enabled;
         if (enabled) sendAnnouncement();
+    }
+    public void setProtocolProfile(String clientId, String name, String mode) {
+        presenceClientId = clientId == null ? "" : clientId;
+        presenceName = name == null ? "" : name;
+        presenceMode = "host".equals(mode) ? "host" : "direct";
+        sendAnnouncement();
     }
 
     private synchronized void startSocket() {
@@ -127,6 +141,12 @@ public final class LanDiscovery implements AutoCloseable {
                     JsonObject peer = new JsonObject(); peer.addProperty("address", address); peer.addProperty("port", PEER_PORT); peer.addProperty("filePort", FILE_PORT);
                     peer.addProperty("clientId", remoteId); peer.addProperty("name", text(message, "name", "مستخدم")); peer.addProperty("hostname", text(message, "hostname", ""));
                     peerFound.accept(peer);
+                } else if (PRESENCE_PROTOCOL.equals(protocol)) {
+                    String remoteId = text(message, "clientId", ""), mode = text(message, "mode", "");
+                    if (!remoteId.matches("[A-Za-z0-9_-]{16,80}") || remoteId.equals(presenceClientId) || !("direct".equals(mode) || "host".equals(mode))) continue;
+                    JsonObject presence = new JsonObject(); presence.addProperty("clientId", remoteId); presence.addProperty("name", text(message, "name", "مستخدم"));
+                    presence.addProperty("mode", mode); presence.addProperty("address", address); presence.addProperty("seenAt", System.currentTimeMillis());
+                    presenceFound.accept(presence);
                 }
             } catch (Exception ex) { if (!source.isClosed()) System.err.println("Wasel discovery receive: " + ex.getMessage()); }
         }
@@ -145,6 +165,11 @@ public final class LanDiscovery implements AutoCloseable {
                 JsonObject peer = new JsonObject(); peer.addProperty("protocol", PEER_PROTOCOL); peer.addProperty("peerPort", PEER_PORT);
                 peer.addProperty("filePort", FILE_PORT); peer.addProperty("clientId", peerClientId); peer.addProperty("name", peerName.isBlank() ? hostname : peerName); peer.addProperty("hostname", hostname);
                 send(active, peer);
+            }
+            if (presenceClientId.matches("[A-Za-z0-9_-]{16,80}")) {
+                JsonObject presence = new JsonObject(); presence.addProperty("protocol", PRESENCE_PROTOCOL); presence.addProperty("clientId", presenceClientId);
+                presence.addProperty("name", presenceName.isBlank() ? hostname : presenceName); presence.addProperty("mode", presenceMode);
+                send(active, presence);
             }
         } catch (Exception ex) { System.err.println("Wasel discovery send: " + ex.getMessage()); }
     }

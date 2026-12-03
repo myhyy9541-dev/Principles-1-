@@ -165,3 +165,33 @@ async function receivePrintOffer(offer, source) {
   source.emit('print-result',{targetClientId:offer.senderClientId,requestId:offer.requestId,ok:result.ok,status:result.status});
   if (!result.ok) toast(result.status); else toast(`تم إرسال المهمة إلى قائمة Windows. ${result.status}`);
 }
+
+async function queuePrivatePrinterFile(file) {
+  const targetId = windowInfo.targetId, targetName = windowInfo.targetName || 'مستخدم';
+  if (!file || !targetId) return;
+  try {
+    const transport = printTransport(targetId);
+    if (!transport?.connected) throw new Error('اتصال المستخدم غير متاح؛ أعد الاتصال ثم حاول.');
+    const requestId = crypto.randomUUID(), listPromise = waitForPrinterList(requestId);
+    transport.emit('print-list-request', { targetClientId: targetId, requestId });
+    const printers = await listPromise;
+    if (!printers?.length) throw new Error(`${targetName} لم يفعّل مشاركة أي طابعة في إعدادات واصل.`);
+    const printer = await choosePrinterOption('اختيار الطابعة', `الطابعات التي يشاركها ${targetName}:`, printers, 'إرسال للطباعة');
+    if (printer) queueFileForPrinter(file, targetId, printer.id, printer.name, targetName);
+  } catch (error) { toast(`تعذر تجهيز الطباعة: ${error.message}`); }
+}
+
+if (windowInfo.role === 'private') {
+  const drop = $('privatePrinterDrop'), input = $('privatePrinterFileInput');
+  drop?.addEventListener('click', () => input?.click());
+  drop?.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); input?.click(); } });
+  if (input) input.onchange = event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) queuePrivatePrinterFile(file); };
+  drop?.addEventListener('dragover', event => { if ([...(event.dataTransfer?.types || [])].includes('Files')) event.preventDefault(); });
+  drop?.addEventListener('dragenter', event => { if ([...(event.dataTransfer?.types || [])].includes('Files')) { event.preventDefault(); drop.classList.add('drag-over'); } });
+  drop?.addEventListener('dragleave', event => { if (!drop.contains(event.relatedTarget)) drop.classList.remove('drag-over'); });
+  drop?.addEventListener('drop', event => {
+    if (![...(event.dataTransfer?.types || [])].includes('Files')) return;
+    event.preventDefault(); event.stopPropagation(); drop.classList.remove('drag-over');
+    const file = event.dataTransfer.files?.[0]; if (file) queuePrivatePrinterFile(file);
+  });
+}

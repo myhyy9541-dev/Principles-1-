@@ -208,6 +208,49 @@ class CoreServicesTest {
         assertEquals("general", store.historyFor("any-client").get(0).getAsJsonObject().get("channel").getAsString());
     }
 
+    @Test void directMessageTtlDeletesOnlyExpiredOneToOneMessagesAndTheirFiles() throws Exception {
+        Path root = temp.resolve("ttl-room"); RoomStore store = openStore(root);
+        long cutoff = 10_000_000L, oldTime = cutoff - 1, newTime = cutoff + 1;
+        String sender = "client_ttl_sender_00001", recipient = "client_ttl_recipient_001";
+        JsonObject oldDirect = ttlMessage("old-direct", "direct", oldTime, sender, recipient, null);
+        JsonObject freshDirect = ttlMessage("fresh-direct", "direct", newTime, sender, recipient, null);
+        JsonObject oldGroup = ttlMessage("old-group", "direct", oldTime, sender, recipient, "group-ttl");
+        JsonObject oldPublic = ttlMessage("old-public", "general", oldTime, sender, null, null);
+        store.addMessages(List.of(oldDirect, freshDirect, oldGroup, oldPublic));
+
+        byte[] fileBytes = "expired direct attachment".getBytes(StandardCharsets.UTF_8);
+        String transfer = UUID.randomUUID().toString();
+        JsonObject meta = new JsonObject(); meta.addProperty("transferId", transfer); meta.addProperty("name", "expired.txt");
+        meta.addProperty("mime", "text/plain"); meta.addProperty("size", fileBytes.length); meta.addProperty("channel", "direct");
+        meta.addProperty("toId", recipient);
+        store.beginUpload(meta, "ttl-socket", sender); store.appendChunk(transfer, 0, Base64.getEncoder().encodeToString(fileBytes), sender);
+        JsonObject file = store.completeUpload(transfer, sender);
+        Path blob = store.filePath(file.get("id").getAsString()); assertNotNull(blob);
+        file.addProperty("time", oldTime); store.addMessage(file);
+        assertEquals(fileBytes.length, store.storedBytes());
+
+        assertEquals(2, store.cleanupExpiredDirectMessages(cutoff));
+        assertNull(store.message("old-direct")); assertNotNull(store.message("fresh-direct"));
+        assertNotNull(store.message("old-group")); assertNotNull(store.message("old-public"));
+        assertNull(store.message(file.get("id").getAsString())); assertFalse(java.nio.file.Files.exists(blob));
+        assertEquals(0, store.storedBytes());
+        try (var connection = java.sql.DriverManager.getConnection("jdbc:sqlite:" + root.resolve("history.db").toAbsolutePath());
+             var query = connection.prepareStatement("SELECT COUNT(*) FROM message_recipients WHERE message_id IN ('old-direct',?)")) {
+            query.setString(1, file.get("id").getAsString());
+            try (var rows = query.executeQuery()) { assertTrue(rows.next()); assertEquals(0, rows.getInt(1)); }
+        }
+        assertEquals(0, store.cleanupExpiredDirectMessages(cutoff));
+    }
+
+    private static JsonObject ttlMessage(String id, String channel, long time, String sender, String recipient, String groupId) {
+        JsonObject message = new JsonObject(); message.addProperty("id", id); message.addProperty("type", "text");
+        message.addProperty("text", id); message.addProperty("channel", channel); message.addProperty("time", time);
+        message.addProperty("senderClientId", sender);
+        if (recipient != null) message.addProperty("toId", recipient);
+        if (groupId != null) message.addProperty("groupId", groupId);
+        return message;
+    }
+
     @Test void messageHistoryHasNoFiveThousandMessageCapAndLoadsInPages() throws Exception {
         Path root = temp.resolve("unbounded-room"); RoomStore store = openStore(root);
         List<JsonObject> batch = new java.util.ArrayList<>();

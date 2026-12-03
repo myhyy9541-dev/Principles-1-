@@ -49,6 +49,7 @@ public final class RoomStore implements AutoCloseable {
             historyDb = DriverManager.getConnection("jdbc:sqlite:" + root.resolve("history.db").toAbsolutePath());
             initializeHistoryDatabase();
             migrateLegacyHistory();
+            cleanupExpiredDirectMessages(System.currentTimeMillis() - 24L * 60 * 60 * 1000);
             recoverUploadsAndReconcileFiles();
         } catch (ClassNotFoundException | SQLException ex) {
             throw new IOException("تعذر فتح قاعدة سجل الرسائل المحلية.", ex);
@@ -194,11 +195,13 @@ public final class RoomStore implements AutoCloseable {
         String id = string(message, "id", "");
         String channel = string(message, "channel", "general");
         String sender = string(message, "senderClientId", "");
-        String toId = string(message, "toId", "");
-        String groupId = string(message, "groupId", "");
+        String toId = string(message, "toId", null);
+        String groupId = string(message, "groupId", null);
         try (PreparedStatement insert = historyDb.prepareStatement("INSERT OR REPLACE INTO messages(id,time,channel,sender_client_id,to_id,group_id,payload) VALUES(?,?,?,?,?,?,?)")) {
             insert.setString(1, id); insert.setLong(2, message.get("time").getAsLong()); insert.setString(3, channel);
-            insert.setString(4, sender); insert.setString(5, toId); insert.setString(6, groupId); insert.setString(7, GSON.toJson(message)); insert.executeUpdate();
+            insert.setString(4, sender); if (toId == null) insert.setNull(5, java.sql.Types.VARCHAR); else insert.setString(5, toId);
+            if (groupId == null) insert.setNull(6, java.sql.Types.VARCHAR); else insert.setString(6, groupId);
+            insert.setString(7, GSON.toJson(message)); insert.executeUpdate();
         }
         try (PreparedStatement delete = historyDb.prepareStatement("DELETE FROM message_recipients WHERE message_id=?")) { delete.setString(1, id); delete.executeUpdate(); }
         List<String> recipientIds = recipients(message);
@@ -468,6 +471,47 @@ public final class RoomStore implements AutoCloseable {
             query.setString(1, id);
             try (ResultSet row = query.executeQuery()) { return row.next() ? JsonParser.parseString(row.getString(1)).getAsJsonObject() : null; }
         } catch (SQLException ex) { throw new IllegalStateException("تعذر قراءة بيانات الرسالة.", ex); }
+    }
+    public synchronized int cleanupExpiredDirectMessages(long cutoff) throws IOException {
+        List<String> ids = new ArrayList<>();
+        List<Path> blobs = new ArrayList<>();
+        try (PreparedStatement select = historyDb.prepareStatement(
+                "SELECT id,payload FROM messages WHERE channel='direct' AND group_id IS NULL AND to_id IS NOT NULL AND time<?")) {
+            select.setLong(1, cutoff);
+            try (ResultSet rows = select.executeQuery()) {
+                while (rows.next()) {
+                    ids.add(rows.getString(1));
+                    try {
+                        JsonObject payload = JsonParser.parseString(rows.getString(2)).getAsJsonObject();
+                        if ("file".equals(string(payload, "type", ""))) {
+                            String diskName = string(payload, "diskName", string(payload, "id", ""));
+                            if (diskName.matches("(?i)[0-9a-f-]{36}")) blobs.add(filesDir.resolve(diskName));
+                        }
+                    } catch (RuntimeException ignored) { }
+                }
+            }
+        } catch (SQLException ex) { throw new IOException("تعذر تحديد الرسائل الثنائية المنتهية.", ex); }
+        if (ids.isEmpty()) return 0;
+        boolean previous;
+        try {
+            previous = historyDb.getAutoCommit(); historyDb.setAutoCommit(false);
+            try (PreparedStatement deleteRecipients = historyDb.prepareStatement("DELETE FROM message_recipients WHERE message_id=?");
+                 PreparedStatement deleteMessage = historyDb.prepareStatement("DELETE FROM messages WHERE id=? AND channel='direct' AND group_id IS NULL AND to_id IS NOT NULL AND time<?")) {
+                for (String id : ids) {
+                    deleteRecipients.setString(1, id); deleteRecipients.addBatch();
+                    deleteMessage.setString(1, id); deleteMessage.setLong(2, cutoff); deleteMessage.addBatch();
+                }
+                deleteRecipients.executeBatch(); deleteMessage.executeBatch(); historyDb.commit();
+            } catch (SQLException | RuntimeException ex) { historyDb.rollback(); throw ex; }
+            finally { historyDb.setAutoCommit(previous); }
+        } catch (SQLException ex) { throw new IOException("تعذر حذف الرسائل الثنائية المنتهية.", ex); }
+        for (Path blob : blobs) {
+            try {
+                if (Files.isRegularFile(blob)) storedBytes = Math.max(0L, storedBytes - Files.size(blob));
+                Files.deleteIfExists(blob);
+            } catch (IOException ignored) { }
+        }
+        return ids.size();
     }
     public long storedBytes() { return storedBytes; }
 

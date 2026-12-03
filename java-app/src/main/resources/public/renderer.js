@@ -18,14 +18,37 @@ if (!clientId) { clientId = `w${crypto.randomUUID().replaceAll('-', '')}`; local
 let connected = false, connecting = false, hostMode = false, currentHost = null, hostFileAddress = '';
 let pendingFile = null, localStream = null, callMode = null, currentMembers = [], socket = null;
 let connectionMode = localStorage.getItem('wasel-connection-mode') || 'direct', p2pActive = false, localPeerSocket = null, selfFileAddress = '127.0.0.1';
+const MANUAL_PROTOCOL_TTL_MS = 30 * 60 * 1000;
+let protocolPolicy = localStorage.getItem('wasel-protocol-policy') || 'auto';
+let manualProtocolMode = localStorage.getItem('wasel-manual-protocol-mode') || '';
+let manualProtocolUntil = Number(localStorage.getItem('wasel-manual-protocol-until') || 0);
+if (protocolPolicy !== 'manual' || !['direct','host'].includes(manualProtocolMode) || manualProtocolUntil <= Date.now()) {
+  protocolPolicy = 'auto'; manualProtocolMode = ''; manualProtocolUntil = 0;
+  localStorage.setItem('wasel-protocol-policy','auto'); localStorage.removeItem('wasel-manual-protocol-mode'); localStorage.removeItem('wasel-manual-protocol-until');
+}
+const discoveredPresence = new Map();
+let autoProtocolCandidate = '', autoProtocolCandidateAt = 0;
 const peerSockets = new Map(), discoveredPeers = new Map(), signalSockets = new Map();
 if (!['direct', 'host'].includes(connectionMode)) connectionMode = 'direct';
 let appSettings = { networkInterface: 'auto', discoveryIntervalMs: 1800, autoConnect: true, openAtLogin: false, theme: 'light', defaultSaveDirectory: '', soundNotifications: true, sharePrinters: false, sharedPrinterIds: [] };
 let discoveredRoom = null, networkSettingsView = null;
 let printerView = null;
-let contacts = [], groups = [], currentChat = windowInfo.role === 'workspace' && windowInfo.targetId && windowInfo.targetId !== 'general' ? `user:${windowInfo.targetId}` : 'general', allMessages = (() => { try { const saved = JSON.parse(localStorage.getItem('wasel-p2p-history') || '[]'); return Array.isArray(saved) ? saved.slice(-500) : []; } catch (_) { return []; } })(), searchTerm = '';
+let contacts = [], groups = [], currentChat = ['workspace','private'].includes(windowInfo.role) && windowInfo.targetId && windowInfo.targetId !== 'general' ? `user:${windowInfo.targetId}` : 'general', allMessages = (() => { try { const saved = JSON.parse(localStorage.getItem('wasel-p2p-history') || '[]'); return Array.isArray(saved) ? saved.slice(-500) : []; } catch (_) { return []; } })(), searchTerm = '';
 const MESSAGE_LOOKUP_CACHE_LIMIT = 1500;
 const messageById = new Map(allMessages.filter(message => message?.id).map(message => [message.id, message]));
+const savedPrivateTextIds = new Set();
+try {
+  const saved = JSON.parse(localStorage.getItem('wasel-saved-private-texts') || '[]');
+  if (Array.isArray(saved)) for (const message of saved) {
+    if (message?.id && message.type === 'text' && message.channel === 'direct' && !message.groupId && message.toId) {
+      savedPrivateTextIds.add(message.id);
+      const existing = messageById.get(message.id);
+      if (existing) Object.assign(existing, message);
+      else { allMessages.push(message); messageById.set(message.id, message); }
+    }
+  }
+  allMessages.sort((a,b)=>(a.time||0)-(b.time||0)||String(a.id).localeCompare(String(b.id)));
+} catch (_) { }
 const historyCursors = new Map(), requestedChatHistory = new WeakMap();
 let historyViewEnd = null, olderHistoryRequest = null, historyCacheTimer = null;
 let acceptingCall = false, startingCall = false, callTransport = null, callPeerId = null, callOwnerId = null, activeCallId = null;
@@ -121,6 +144,12 @@ function addMessage(message, target = $('messages')) {
   const status = mine && message.channel !== 'general' ? `<span class="delivery-state">${(message.readBy || []).length ? '✓✓ تمت القراءة' : (message.deliveredTo || []).length ? '✓ تم التسليم' : '◷ قيد التسليم'}</span>` : '';
   row.innerHTML = `<div class="msg-avatar">${initial}</div><div class="bubble-wrap"><div class="msg-meta"><b>${escapeHtml(message.user || 'النظام')}</b><span class="msg-time">${formatTime(message.time)}</span>${status}</div><div class="bubble">${content}</div></div>`;
   row.dataset.messageId = message.id || '';
+  if (windowInfo.role === 'private' && isOneToOnePrivateMessage(message) && message.type === 'text') {
+    const save = document.createElement('button'); save.type = 'button'; save.className = 'preview-button';
+    if (savedPrivateTextIds.has(message.id)) { save.textContent = 'محفوظ على هذا الجهاز'; save.disabled = true; }
+    else { save.textContent = 'حفظ النص على هذا الجهاز'; save.dataset.savePrivateId = message.id; }
+    row.querySelector('.bubble-wrap').append(save);
+  }
   target.append(row);
 }
 function rememberMessage(message) {
@@ -154,6 +183,8 @@ function showFilePreview(message) {
   dialog.showModal();
 }
 $('messages').addEventListener('click', event => {
+  const saveButton = event.target.closest('[data-save-private-id]');
+  if (saveButton) { const message = lookupMessage(saveButton.dataset.savePrivateId); if (message) savePrivateTextMessage(message); return; }
   const printButton = event.target.closest('[data-print-id]');
   if (printButton) { const message = lookupMessage(printButton.dataset.printId); if (message?.type === 'file') requestRemotePrint(message).catch(error => toast(error.message)); return; }
   const thumbnail = event.target.closest('.image-preview');
@@ -188,6 +219,7 @@ function mergeMessages(messages) {
   const fresh = [];
   for (const message of messages || []) {
     if (!message?.id) continue;
+    if (isOneToOnePrivateMessage(message) && !savedPrivateTextIds.has(message.id) && Number(message.time || 0) < Date.now() - 24 * 60 * 60 * 1000) continue;
     const old = messageById.get(message.id);
     if (old) Object.assign(old, message);
     else { rememberMessage(message); fresh.push(message); }
@@ -203,6 +235,7 @@ function mergeMessages(messages) {
       allMessages = merged.concat(allMessages.slice(i), fresh.slice(j));
     }
   }
+  purgeExpiredPrivateMessages();
   persistHistoryCache();
   return fresh.length;
 }
@@ -349,6 +382,95 @@ function formatSize(bytes = 0) {
   if (bytes >= 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} غ.ب`;
   return bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} ك.ب` : `${(bytes / 1024 / 1024).toFixed(1)} م.ب`;
 }
+const pendingAutoSaveFiles = new Map();
+const activeAutoSaveDownloads = new Set(), autoSaveRetries = new Map(), autoSaveTimeouts = new Map();
+let autoSaveFolderNoticeShown = false;
+function isOneToOnePrivateMessage(message) {
+  return message?.channel === 'direct' && !message.groupId && message.toId &&
+    ((message.senderClientId === clientId && message.toId !== clientId) || (message.toId === clientId && message.senderClientId !== clientId));
+}
+function purgeExpiredPrivateMessages() {
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000, before = allMessages.length;
+  const expired = [];
+  allMessages = allMessages.filter(message => {
+    const remove = isOneToOnePrivateMessage(message) && !savedPrivateTextIds.has(message.id) && Number(message.time || 0) < cutoff;
+    if (remove) expired.push(message.id);
+    return !remove;
+  });
+  for (const id of expired) messageById.delete(id);
+  if (expired.length) persistHistoryCache();
+  return before - allMessages.length;
+}
+function savePrivateTextMessage(message) {
+  if (windowInfo.role !== 'private' || message?.type !== 'text' || !isOneToOnePrivateMessage(message)) return;
+  try {
+    const saved = JSON.parse(localStorage.getItem('wasel-saved-private-texts') || '[]');
+    const next = Array.isArray(saved) ? saved.filter(item => item?.id !== message.id) : [];
+    next.push(JSON.parse(JSON.stringify(message)));
+    const retained = next.slice(-500);
+    localStorage.setItem('wasel-saved-private-texts', JSON.stringify(retained));
+    savedPrivateTextIds.clear(); retained.forEach(item => savedPrivateTextIds.add(item.id));
+    purgeExpiredPrivateMessages(); persistHistoryCache(); renderMessages(); toast('حُفظ النص على هذا الجهاز ولن يُحذف مع انتهاء سجل الغرفة.');
+  } catch (_) { toast('تعذر حفظ النص محلياً؛ قد تكون مساحة التطبيق ممتلئة.'); }
+}
+purgeExpiredPrivateMessages();
+function isAutoSaveDocumentOrImage(message) {
+  const ext = String(message?.name || '').split('.').pop().toLowerCase(), mime = String(message?.mime || '').toLowerCase();
+  return mime.startsWith('image/') || ['pdf','doc','docx','xls','xlsx','ppt','pptx','txt','rtf','csv','odt','ods','odp'].includes(ext);
+}
+function autoSavePrivateAttachment(message) {
+  if (!isOneToOnePrivateMessage(message) || message.type !== 'file' || message.senderClientId === clientId || !isAutoSaveDocumentOrImage(message)) return;
+  pendingAutoSaveFiles.set(message.id, message);
+  if (!appSettings.defaultSaveDirectory) {
+    if (!autoSaveFolderNoticeShown) { toast('لتنزيل الصور والمستندات الخاصة تلقائياً، حدّد مجلد الحفظ في الإعدادات.'); autoSaveFolderNoticeShown = true; }
+    return;
+  }
+  if(activeAutoSaveDownloads.has(message.id))return;
+  let saved=[],claims={};
+  try{saved=JSON.parse(localStorage.getItem('wasel-auto-saved-files')||'[]');}catch(_){}
+  if(!Array.isArray(saved))saved=[];
+  if(saved.includes(message.id)){pendingAutoSaveFiles.delete(message.id);return;}
+  try{claims=JSON.parse(localStorage.getItem('wasel-auto-save-claims')||'{}');}catch(_){}
+  if(!claims||Array.isArray(claims)||typeof claims!=='object')claims={};
+  const now=Date.now();for(const [id,time] of Object.entries(claims))if(now-Number(time)>10*60*1000)delete claims[id];
+  if(claims[message.id]&&now-Number(claims[message.id])<10*60*1000){pendingAutoSaveFiles.delete(message.id);return;}
+  claims[message.id]=now;try{localStorage.setItem('wasel-auto-save-claims',JSON.stringify(claims));}catch(_){}
+  try {
+    const href=fileUrl(message.id,message);if(!href||href==='#')throw new Error('تعذر تحديد عنوان الملف.');
+    activeAutoSaveDownloads.add(message.id);
+    const link=document.createElement('a');link.href=href;link.download=message.name||'ملف';link.style.display='none';document.body.append(link);link.click();link.remove();
+    toast(`بدأ تنزيل «${message.name||'الملف'}» إلى مجلد الحفظ المحدد.`);
+    const timeoutMs=Math.min(30*60*1000,Math.max(120*1000,Number(message.size||0)/1024/1024*2000+60*1000));
+    const timeout=setTimeout(()=>{autoSaveTimeouts.delete(message.id);if(activeAutoSaveDownloads.has(message.id))window.onWaselAutoSaveResult(message.id,false);},timeoutMs);
+    autoSaveTimeouts.set(message.id,timeout);
+  } catch(error) {
+    delete claims[message.id];try{localStorage.setItem('wasel-auto-save-claims',JSON.stringify(claims));}catch(_){}
+    window.onWaselAutoSaveResult(message.id,false,error.message||'تعذر بدء التنزيل.');
+  }
+}
+window.onWaselAutoSaveResult = (messageId, success, reason = '') => {
+  if(!activeAutoSaveDownloads.has(messageId))return;
+  activeAutoSaveDownloads.delete(messageId);
+  clearTimeout(autoSaveTimeouts.get(messageId));autoSaveTimeouts.delete(messageId);
+  let claims={};try{claims=JSON.parse(localStorage.getItem('wasel-auto-save-claims')||'{}');}catch(_){}
+  if(!claims||Array.isArray(claims)||typeof claims!=='object')claims={};
+  delete claims[messageId];try{localStorage.setItem('wasel-auto-save-claims',JSON.stringify(claims));}catch(_){}
+  const message=pendingAutoSaveFiles.get(messageId);if(!message)return;
+  if(success) {
+    let saved=[];try{saved=JSON.parse(localStorage.getItem('wasel-auto-saved-files')||'[]');}catch(_){}
+    if(!Array.isArray(saved))saved=[];
+    if(!saved.includes(messageId))saved.push(messageId);
+    if(saved.length>1500)saved=saved.slice(-1000);
+    try{localStorage.setItem('wasel-auto-saved-files',JSON.stringify(saved));}catch(_){}
+    pendingAutoSaveFiles.delete(messageId);autoSaveRetries.delete(messageId);
+    toast(`تم حفظ «${message.name||'الملف'}» في مجلد الحفظ المحدد.`);
+  } else {
+    const retries=autoSaveRetries.get(messageId)||0;
+    if(retries<1&&appSettings.defaultSaveDirectory){autoSaveRetries.set(messageId,retries+1);setTimeout(()=>autoSavePrivateAttachment(message),5000);}
+    else toast(`لم يكتمل حفظ «${message.name||'الملف'}»${reason?`: ${reason}`:'.'} لم يُسجّل كملف محفوظ؛ سيبقى في سجل المحادثة حتى انتهاء مدة الاحتفاظ.`);
+  }
+};
+function flushPendingAutoSaves() { for (const message of pendingAutoSaveFiles.values()) autoSavePrivateAttachment(message); }
 function renderMembers(members) {
   if (connectionMode === 'direct') { renderPeerMembers(); return; }
   const nextIds = new Set(members.map(member => member.id));
@@ -390,7 +512,7 @@ function renderMonitorMembers() {
     const printers = sharedPrinterDirectory.get(user.clientId) || [];
     return `<article class="monitor-user" data-user="${escapeHtml(user.clientId)}"><input class="monitor-user-check" type="checkbox" value="${escapeHtml(user.clientId)}" aria-label="تحديد ${escapeHtml(user.name)}" ${selected.has(user.clientId) ? 'checked' : ''}><div class="monitor-user-info" data-open-user="${escapeHtml(user.clientId)}" title="انقر مرتين لفتح المحادثة"><div class="monitor-user-name">${escapeHtml(user.name)}</div><div class="monitor-user-state online">متصل${printers.length ? ` · ${printers.length} طابعة مشتركة` : ''}</div></div><button class="monitor-action" data-user-action="chat" title="فتح المحادثة مع ${escapeHtml(user.name)}">✉</button><button class="monitor-action" data-user-action="audio" title="دعوة صوتية">☎</button><button class="monitor-action" data-user-action="video" title="دعوة فيديو">▣</button></article>`;
   }).join('');
-  $('monitorMembers').querySelectorAll('[data-open-user]').forEach(element => element.addEventListener('dblclick', () => openWorkspace(element.dataset.openUser)));
+  $('monitorMembers').querySelectorAll('[data-open-user]').forEach(element => element.addEventListener('dblclick', () => { const user = users.find(item => item.clientId === element.dataset.openUser); if (user) openPrivateWindow(user.clientId, user.name); }));
   $('monitorMembers').querySelectorAll('[data-user-action]').forEach(button => button.addEventListener('click', () => {
     const card = button.closest('[data-user]'), target = users.find(user => user.clientId === card?.dataset.user); if (!target) return;
     if (button.dataset.userAction === 'chat') openWorkspace(target.clientId, target.name);
@@ -401,6 +523,10 @@ function renderMonitorMembers() {
 async function openWorkspace(targetId, targetName = 'محادثة عامة') {
   try { await window.wasel.openWindow({ view: 'workspace', targetId: targetId || 'general', targetName }); }
   catch (error) { toast(`تعذر فتح نافذة المحادثة: ${error.message}`); }
+}
+async function openPrivateWindow(targetId, targetName = 'مستخدم') {
+  try { await window.wasel.openWindow({ view: 'private', targetId, targetName }); }
+  catch (error) { toast(`تعذر فتح النافذة الثنائية: ${error.message}`); }
 }
 async function requestCallWindow(mode, targets = []) {
   if (windowInfo.role === 'call') return startCall(mode, true, null, targets);
@@ -532,6 +658,7 @@ function handleEvent(event, data, source = socket) {
       if (windowInfo.role === 'monitor' && data?.senderClientId !== clientId) playNotification('message');
       if (connectionMode === 'direct') { file.fileHost = fromPeer?.address || (source === localPeerSocket ? '127.0.0.1' : '127.0.0.1'); file.filePort = fromPeer?.filePort || currentHost?.filePort || 43822; }
       mergeMessages([file]);
+      autoSavePrivateAttachment(file);
       if (messageBelongsFor(file, currentChat) && historyViewEnd == null) renderMessages();
       break;
     }
@@ -632,7 +759,7 @@ async function startPeerMode() {
       else localPeerSocket.emit('update-profile', { name: myName });
     }
     for (const peer of discoveredPeers.values()) connectPeer(peer);
-    $('connectionModeSelect').value = 'direct';
+    publishPresenceProfile(); syncProtocolSelector();
     $('createRoom').textContent = '＋ إنشاء غرفة مؤقتة';
     $('connectionText').textContent = 'يتم اكتشاف أجهزة P2P تلقائياً…';
   } catch (error) { p2pActive = false; toast(`تعذر بدء P2P: ${error.message}`); }
@@ -644,10 +771,55 @@ async function stopPeerMode() {
   if (localPeerSocket) { const old = localPeerSocket; forgetHistorySource(old); old.disconnect(); if (socket === old) socket = null; localPeerSocket = null; }
   try { await window.wasel.stopPeer(); } catch (_) { }
 }
+function publishPresenceProfile() {
+  if (typeof window.wasel.updateProtocolProfile === 'function') window.wasel.updateProtocolProfile({clientId,name:myName,mode:connectionMode}).catch(()=>{});
+}
+function syncProtocolSelector() {
+  const select=$('connectionModeSelect'); if(!select)return;
+  select.value=protocolPolicy==='manual'&&manualProtocolUntil>Date.now()?manualProtocolMode:'auto';
+  select.title=protocolPolicy==='manual'?`اختيار يدوي مؤقت حتى ${new Date(manualProtocolUntil).toLocaleTimeString('ar',{hour:'2-digit',minute:'2-digit'})}`:'يختار وضع الاتصال الذي يستخدمه معظم الأجهزة المكتشفة؛ التوافق تقريبي بحسب رسائل UDP المرئية.';
+}
+function activeProtocolVotes() {
+  const now=Date.now(),ttl=Math.max(15000,(appSettings.discoveryIntervalMs||1800)*6),votes=new Map([[clientId,connectionMode]]);
+  for(const [id,presence] of discoveredPresence){if(now-(presence.seenAt||0)>ttl)discoveredPresence.delete(id);else votes.set(id,presence.mode);}
+  return votes;
+}
+function evaluateAutoProtocol(force=false) {
+  if(protocolPolicy!=='auto')return;
+  if(hostMode)return;
+  const votes=activeProtocolVotes();let direct=0,host=0;
+  for(const mode of votes.values())mode==='host'?host++:direct++;
+  let desired;
+  if(direct>host)desired='direct';else if(host>direct)desired='host';else {const leader=[...votes.keys()].sort()[0];desired=votes.get(leader)||'direct';}
+  if(desired==='host'&&!discoveredRoom&&!hostMode)desired='direct';
+  if(desired===connectionMode){autoProtocolCandidate='';autoProtocolCandidateAt=0;syncProtocolSelector();return;}
+  if(autoProtocolCandidate!==desired){autoProtocolCandidate=desired;autoProtocolCandidateAt=Date.now();return;}
+  if(!force&&Date.now()-autoProtocolCandidateAt<8000)return;
+  autoProtocolCandidate='';autoProtocolCandidateAt=0;
+  setConnectionMode(desired).catch(error=>toast(`تعذر تطبيق اختيار الاتصال التلقائي: ${error.message}`));
+}
+async function chooseProtocol(choice,broadcast=true) {
+  if(choice==='auto') {
+    protocolPolicy='auto';manualProtocolMode='';manualProtocolUntil=0;
+    localStorage.setItem('wasel-protocol-policy','auto');localStorage.removeItem('wasel-manual-protocol-mode');localStorage.removeItem('wasel-manual-protocol-until');
+    syncProtocolSelector();if(broadcast)appChannel.postMessage({type:'protocol-choice',choice:'auto',from:windowInfo.id});
+    evaluateAutoProtocol(true);return;
+  }
+  if(!['direct','host'].includes(choice))return;
+  protocolPolicy='manual';manualProtocolMode=choice;manualProtocolUntil=Date.now()+MANUAL_PROTOCOL_TTL_MS;
+  localStorage.setItem('wasel-protocol-policy','manual');localStorage.setItem('wasel-manual-protocol-mode',choice);localStorage.setItem('wasel-manual-protocol-until',String(manualProtocolUntil));
+  syncProtocolSelector();if(broadcast)appChannel.postMessage({type:'protocol-choice',choice,until:manualProtocolUntil,from:windowInfo.id});
+  await setConnectionMode(choice);
+}
+window.wasel.onPresenceFound(presence=>{
+  if(!presence?.clientId||presence.clientId===clientId||!['direct','host'].includes(presence.mode))return;
+  discoveredPresence.set(presence.clientId,{...presence,seenAt:Date.now()});evaluateAutoProtocol();
+});
 async function setConnectionMode(mode, announce = true) {
-  if (!['direct', 'host'].includes(mode) || mode === connectionMode) return;
+  if (!['direct', 'host'].includes(mode)) return;
+  if(mode===connectionMode){publishPresenceProfile();syncProtocolSelector();return;}
   connectionMode = mode; localStorage.setItem('wasel-connection-mode', mode);
-  $('connectionModeSelect').value = mode; closeCall(); if (windowInfo.role !== 'workspace') currentChat = 'general';
+  closeCall(); if (!['workspace','private'].includes(windowInfo.role)) currentChat = 'general';
   if (announce) appChannel.postMessage({ type: 'connection-mode', mode, from: windowInfo.id });
   if (mode === 'direct') {
     if (socket && socket !== localPeerSocket) { socket.disconnect(); socket = null; }
@@ -660,18 +832,27 @@ async function setConnectionMode(mode, announce = true) {
     if (hostMode) connect('127.0.0.1', 43821, 43822);
     else if (discoveredRoom && appSettings.autoConnect) connect(discoveredRoom.address, discoveredRoom.port, discoveredRoom.filePort);
   }
-  renderChatOptions(); renderMessages();
+  publishPresenceProfile();syncProtocolSelector();renderChatOptions(); renderMessages();
 }
 appChannel.addEventListener('message', event => {
   const data = event.data || {};
   if (data.from === windowInfo.id) return;
   if (data.type === 'connection-mode' && ['direct','host'].includes(data.mode)) setConnectionMode(data.mode, false);
+  else if(data.type==='protocol-choice') {
+    if(data.choice==='auto'){protocolPolicy='auto';manualProtocolMode='';manualProtocolUntil=0;localStorage.setItem('wasel-protocol-policy','auto');localStorage.removeItem('wasel-manual-protocol-mode');localStorage.removeItem('wasel-manual-protocol-until');syncProtocolSelector();evaluateAutoProtocol(true);}
+    else if(['direct','host'].includes(data.choice)){protocolPolicy='manual';manualProtocolMode=data.choice;manualProtocolUntil=Number(data.until)||Date.now()+MANUAL_PROTOCOL_TTL_MS;localStorage.setItem('wasel-protocol-policy','manual');localStorage.setItem('wasel-manual-protocol-mode',manualProtocolMode);localStorage.setItem('wasel-manual-protocol-until',String(manualProtocolUntil));syncProtocolSelector();setConnectionMode(data.choice,false);}
+  }
   else if (data.type === 'connect-host' && connectionMode === 'host' && data.address) connect(data.address, Number(data.port) || 43821, Number(data.filePort) || 43822, false);
 });
+setInterval(()=>{
+  if(protocolPolicy==='manual'&&manualProtocolUntil&&Date.now()>=manualProtocolUntil){protocolPolicy='auto';manualProtocolMode='';manualProtocolUntil=0;localStorage.setItem('wasel-protocol-policy','auto');localStorage.removeItem('wasel-manual-protocol-mode');localStorage.removeItem('wasel-manual-protocol-until');syncProtocolSelector();appChannel.postMessage({type:'protocol-choice',choice:'auto',from:windowInfo.id});evaluateAutoProtocol(true);}
+  else evaluateAutoProtocol();
+},5000);
 window.addEventListener('storage', event => {
   if (event.key === 'wasel-connection-mode' && ['direct','host'].includes(event.newValue)) setConnectionMode(event.newValue, false);
   if (event.key === 'wasel-name' && event.newValue) {
     myName = event.newValue;
+    publishPresenceProfile();
     if (connectionMode === 'direct') startPeerMode();
     else if (currentHost) connect(currentHost.address,currentHost.port,currentHost.filePort,false);
     else if (discoveredRoom && appSettings.autoConnect) connect(discoveredRoom.address,discoveredRoom.port,discoveredRoom.filePort,false);
@@ -681,6 +862,7 @@ window.wasel.onRoomFound(room => {
   discoveredRoom = room;
   $('detectedRoomText').textContent = `تم العثور على مضيف «${room.name || 'غرفة محلية'}» · ${room.address}:${room.port}`;
   $('connectDetectedBtn').disabled = false;
+  if(protocolPolicy==='auto')evaluateAutoProtocol();
   if (connectionMode === 'host' && appSettings.autoConnect && !connected && !connecting && !hostMode) connect(room.address, room.port, room.filePort);
 });
 window.wasel.onPeerFound(peer => {
@@ -693,6 +875,7 @@ window.wasel.onPeerFound(peer => {
   if (connectionMode === 'direct') refreshPeerContacts();
 });
 setInterval(() => {
+  if (purgeExpiredPrivateMessages()) renderMessages();
   const ttl = Math.max(15000, (appSettings.discoveryIntervalMs || 1800) * 3);
   let changed = false;
   for (const [id, peer] of discoveredPeers) if (Date.now() - (peer.lastSeen || 0) > ttl) {
@@ -818,9 +1001,9 @@ window.addEventListener('pointercancel', stopVoiceRecording);
 $('voiceRecordBtn').addEventListener('keydown', event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) { event.preventDefault(); recordingRequested = true; beginVoiceRecording(); } });
 $('voiceRecordBtn').addEventListener('keyup', event => { if (event.key === ' ' || event.key === 'Enter') stopVoiceRecording(); });
 let dragDepth = 0;
-document.addEventListener('dragenter', event => { if (event.target.closest?.('[data-printer-id]') || ![...(event.dataTransfer?.types || [])].includes('Files')) return; event.preventDefault(); dragDepth++; $('dropOverlay').classList.remove('hidden'); });
+document.addEventListener('dragenter', event => { if (event.target.closest?.('[data-printer-id], [data-private-printer-drop]') || ![...(event.dataTransfer?.types || [])].includes('Files')) return; event.preventDefault(); dragDepth++; $('dropOverlay').classList.remove('hidden'); });
 document.addEventListener('dragover', event => { if ([...(event.dataTransfer?.types || [])].includes('Files')) event.preventDefault(); });
-document.addEventListener('dragleave', event => { if (event.target.closest?.('[data-printer-id]') || ![...(event.dataTransfer?.types || [])].includes('Files')) return; dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) $('dropOverlay').classList.add('hidden'); });
+document.addEventListener('dragleave', event => { if (event.target.closest?.('[data-printer-id], [data-private-printer-drop]') || ![...(event.dataTransfer?.types || [])].includes('Files')) return; dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) $('dropOverlay').classList.add('hidden'); });
 document.addEventListener('drop', event => {
   if (![...(event.dataTransfer?.types || [])].includes('Files')) return;
   event.preventDefault(); dragDepth = 0; $('dropOverlay').classList.add('hidden'); queueFiles([...event.dataTransfer.files]);
@@ -1061,12 +1244,12 @@ async function startCall(mode, initiator = true, incomingTransport = null, selec
 }
 $('voiceBtn').onclick = async () => {
   if (windowInfo.role === 'call') { const targets = await chooseCallRecipients('audio'); if (targets?.length) startCall('audio', true, null, targets); }
-  else if (windowInfo.role === 'workspace') requestCallWindow('audio', [{ clientId: windowInfo.targetId, name: windowInfo.targetName || 'مستخدم' }]);
+  else if (['workspace','private'].includes(windowInfo.role)) requestCallWindow('audio', [{ clientId: windowInfo.targetId, name: windowInfo.targetName || 'مستخدم' }]);
   else requestCallWindow('audio', selectedMonitorTargets());
 };
 $('videoBtn').onclick = async () => {
   if (windowInfo.role === 'call') { const targets = await chooseCallRecipients('video'); if (targets?.length) startCall('video', true, null, targets); }
-  else if (windowInfo.role === 'workspace') requestCallWindow('video', [{ clientId: windowInfo.targetId, name: windowInfo.targetName || 'مستخدم' }]);
+  else if (['workspace','private'].includes(windowInfo.role)) requestCallWindow('video', [{ clientId: windowInfo.targetId, name: windowInfo.targetName || 'مستخدم' }]);
   else requestCallWindow('video', selectedMonitorTargets());
 };
 appChannel.addEventListener('message', event => {
@@ -1248,7 +1431,7 @@ window.closeCallFromNative = () => { closeCall(); window.wasel.hideWindow().catc
 window.addEventListener('beforeunload', () => {
   if (callMode && windowInfo.role === 'call') (callTransport || socket)?.emit('signal', { ...(connectionMode === 'direct' && callPeerId ? { to: callPeerId } : {}), description: { type: 'call-end', callId: activeCallId } });
   socket?.disconnect();
-  if (windowInfo.role === 'workspace') window.wasel.unregisterWindow().catch(() => {});
+  if (['workspace','private'].includes(windowInfo.role)) window.wasel.unregisterWindow().catch(() => {});
 });
 window.wasel.lanInfo().then(info => {
   if (!connected) $('connectionText').textContent = `بانتظار مضيف على الشبكة · ${info.hostname}`;
@@ -1296,12 +1479,13 @@ async function loadSettings(openDialog = false) {
     catch (error) { $('printerList').textContent = `تعذر قراءة الطابعات المحلية: ${error.message}`; }
     const rememberedName = localStorage.getItem('wasel-name');
     $('displayNameInput').value = rememberedName || '';
+    flushPendingAutoSaves();
     applyTheme(appSettings.theme || 'light');
-    $('connectionModeSelect').value = connectionMode;
+    syncProtocolSelector();publishPresenceProfile();
     if (rememberedName && connectionMode === 'direct') startPeerMode();
     if (openDialog) $('settingsDialog').showModal();
     else if (!rememberedName && windowInfo.role === 'monitor') $('settingsDialog').showModal();
-    if (windowInfo.role === 'workspace') selectChat(currentChat);
+    if (['workspace','private'].includes(windowInfo.role)) selectChat(currentChat);
   } catch (error) { toast(`تعذر تحميل الإعدادات: ${error.message}`); }
 }
 $('settingsBtn').onclick = () => loadSettings(true);
@@ -1310,7 +1494,7 @@ $('monitorOpenMain').onclick = () => openWorkspace('general','المحادثة �
 $('monitorAudioCall').onclick = () => requestCallWindow('audio', selectedMonitorTargets());
 $('monitorVideoCall').onclick = () => requestCallWindow('video', selectedMonitorTargets());
 $('refreshSharedPrinters').onclick = () => { printerDirectoryLastRefresh = 0; refreshSharedPrinterDirectory(true); };
-$('connectionModeSelect').onchange = event => setConnectionMode(event.target.value);
+$('connectionModeSelect').onchange = event => chooseProtocol(event.target.value);
 $('closeSettingsBtn').onclick = () => $('settingsDialog').close();
 $('networkInterfaceSelect').onchange = updateNetworkSummary;
 $('saveSettingsBtn').onclick = async () => {
@@ -1332,11 +1516,13 @@ $('saveSettingsBtn').onclick = async () => {
   try {
     const view = await window.wasel.saveSettings(next);
     appSettings = view.settings;
+    flushPendingAutoSaves();
     localStorage.setItem('wasel-name', name); myName = name;
     if (connectionMode === 'direct') {
       if (p2pActive) for (const item of peerSockets.values()) if (item.socket.connected) item.socket.emit('update-profile', { name });
       startPeerMode();
     } else if (connected) socket.emit('update-profile', { name });
+    publishPresenceProfile();
     renderNetworkSettings(view); applyTheme(appSettings.theme);
     printerView = await window.wasel.getPrinters(); renderPrinterSettings(printerView);
     $('settingsDialog').close(); toast('تم حفظ إعدادات هذا الجهاز.');
@@ -1346,14 +1532,12 @@ $('saveSettingsBtn').onclick = async () => {
 };
 $('connectDetectedBtn').onclick = () => {
   if (!discoveredRoom) return toast('لم يُكتشف مضيف بعد.');
-  if (connectionMode !== 'host') setConnectionMode('host').then(() => connect(discoveredRoom.address, discoveredRoom.port, discoveredRoom.filePort));
-  else connect(discoveredRoom.address, discoveredRoom.port, discoveredRoom.filePort);
+  chooseProtocol('host').then(() => connect(discoveredRoom.address, discoveredRoom.port, discoveredRoom.filePort));
 };
 $('connectHostBtn').onclick = () => {
   const address = $('manualHostInput').value.trim();
   if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(address) || address.split('.').some(octet => Number(octet) > 255)) return toast('أدخل عنوان IPv4 صحيحاً للمضيف.');
-  if (connectionMode !== 'host') setConnectionMode('host').then(() => connect(address, 43821, 43822));
-  else connect(address, 43821, 43822);
+  chooseProtocol('host').then(() => connect(address, 43821, 43822));
 };
 $('copyLocalIpBtn').onclick = async () => {
   const text = $('networkInfoText').textContent;

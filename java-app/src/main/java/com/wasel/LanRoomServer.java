@@ -73,7 +73,7 @@ public final class LanRoomServer implements AutoCloseable {
         String windowId = text(raw, "windowId", "");
         if (!windowId.isEmpty() && !windowId.matches("(?i)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{1,64})")) { send(client, "notice", "معرّف النافذة غير صالح."); return; }
         String windowRole = text(raw, "windowRole", "monitor");
-        if (!Set.of("monitor", "workspace", "call").contains(windowRole)) { send(client, "notice", "دور النافذة غير صالح."); return; }
+        if (!Set.of("monitor", "workspace", "private", "call").contains(windowRole)) { send(client, "notice", "دور النافذة غير صالح."); return; }
         String name = cleanName(text(raw, "name", "مستخدم"));
         boolean firstWindow = clientsForClient(clientId).isEmpty();
         JsonObject user = new JsonObject(); user.addProperty("id", client.getSessionId().toString()); user.addProperty("clientId", clientId); user.addProperty("name", name); user.addProperty("joinedAt", System.currentTimeMillis());
