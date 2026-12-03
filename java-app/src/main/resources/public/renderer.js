@@ -15,7 +15,7 @@ const HISTORY_PAGE_SIZE = 200, IMAGE_PREVIEW_MAX_BYTES = 8 * 1024 * 1024;
 let myName = localStorage.getItem('wasel-name') || 'مستخدم';
 let clientId = localStorage.getItem('wasel-client-id');
 if (!clientId) { clientId = `w${crypto.randomUUID().replaceAll('-', '')}`; localStorage.setItem('wasel-client-id', clientId); }
-let connected = false, connecting = false, hostMode = false, currentHost = null;
+let connected = false, connecting = false, hostMode = false, currentHost = null, hostFileAddress = '';
 let pendingFile = null, localStream = null, callMode = null, currentMembers = [], socket = null;
 let connectionMode = localStorage.getItem('wasel-connection-mode') || 'direct', p2pActive = false, localPeerSocket = null, selfFileAddress = '127.0.0.1';
 const peerSockets = new Map(), discoveredPeers = new Map(), signalSockets = new Map();
@@ -424,7 +424,7 @@ function renderMonitorPrinters() {
   if (windowInfo.role !== 'monitor' || !$('monitorPrinters')) return;
   const rows = [...sharedPrinterDirectory.entries()].flatMap(([client, printers]) => {
     const owner = monitorOnlineUsers().find(user => user.clientId === client);
-    return owner ? printers.map(printer => `<div class="monitor-printer"><span>🖨 ${escapeHtml(printer.name || 'طابعة')}</span><small>${escapeHtml(owner.name)}</small></div>`) : [];
+    return owner ? printers.map(printer => `<button type="button" class="monitor-printer" data-owner="${escapeHtml(client)}" data-printer-id="${escapeHtml(printer.id)}" data-printer-name="${escapeHtml(printer.name||'طابعة')}" data-owner-name="${escapeHtml(owner.name)}" title="اسحب ملفاً للطباعة أو اضغط لاختياره"><span>🖨 ${escapeHtml(printer.name || 'طابعة')}</span><small>${escapeHtml(owner.name)} · أسقط ملفاً للطباعة</small></button>`) : [];
   });
   $('monitorPrinters').innerHTML = rows.length ? rows.join('') : '<span class="monitor-empty">لا توجد طابعات مشاركة حالياً، أو لم يفعّل أصحابها المشاركة.</span>';
 }
@@ -707,6 +707,7 @@ setInterval(() => {
 }, 5000);
 window.wasel.onRoomStarted(data => {
   hostMode = true;
+  hostFileAddress = (data.addresses||[]).find(address=>/^(?:\d{1,3}\.){3}\d{1,3}$/.test(address)&&!address.startsWith('127.'))||'';
   $('roomBanner').classList.remove('hidden');
   $('hostAddress').textContent = `العنوان: ${data.addresses.join(' · ')} — المنفذ ${data.port}`;
   connect('127.0.0.1', data.port, data.filePort);
@@ -761,16 +762,18 @@ $('folderBtn').onclick = () => $('folderInput').click();
 $('fileInput').onchange = event => { queueFiles([...event.target.files]); event.target.value = ''; };
 $('folderInput').onchange = event => { queueFiles([...event.target.files], true); event.target.value = ''; };
 function queueFiles(files, folder = false, targetOverride = null) {
-  if (!files.length) return;
+  if (!files.length) return [];
   const target = targetOverride || selectedTarget();
-  if (connectionMode === 'direct' && !target.toId) return toast('في وضع P2P اختر محادثة شخص محدد قبل إرسال ملف أو صورة.');
+  if (connectionMode === 'direct' && !target.toId) { toast('في وضع P2P اختر محادثة شخص محدد قبل إرسال ملف أو صورة.'); return []; }
+  const jobs=[];
   for (const file of files) {
     if (!file.size) { toast(`تم تجاهل الملف الفارغ: ${file.name}`); continue; }
     if (file.size > MAX_FILE_BYTES) { toast(`تم تجاهل الملف؛ الحد الأقصى 1 غيغابايت: ${file.name}`); continue; }
     const name = folder && file.webkitRelativePath ? file.webkitRelativePath : file.name;
     const job = { id: crypto.randomUUID(), file, name, target, offset: 0, paused: false, canceled: false, state: 'بالانتظار' };
-    transfers.set(job.id, job); renderTransfers(); runUpload(job);
+    jobs.push(job); transfers.set(job.id, job); renderTransfers(); runUpload(job);
   }
+  return jobs;
 }
 let recordingRequested = false, voiceRecorder = null, voiceRecorderStream = null, voiceRecorderChunks = [], voiceRecorderTarget = null;
 async function beginVoiceRecording() {
@@ -815,9 +818,9 @@ window.addEventListener('pointercancel', stopVoiceRecording);
 $('voiceRecordBtn').addEventListener('keydown', event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) { event.preventDefault(); recordingRequested = true; beginVoiceRecording(); } });
 $('voiceRecordBtn').addEventListener('keyup', event => { if (event.key === ' ' || event.key === 'Enter') stopVoiceRecording(); });
 let dragDepth = 0;
-document.addEventListener('dragenter', event => { if (![...(event.dataTransfer?.types || [])].includes('Files')) return; event.preventDefault(); dragDepth++; $('dropOverlay').classList.remove('hidden'); });
+document.addEventListener('dragenter', event => { if (event.target.closest?.('[data-printer-id]') || ![...(event.dataTransfer?.types || [])].includes('Files')) return; event.preventDefault(); dragDepth++; $('dropOverlay').classList.remove('hidden'); });
 document.addEventListener('dragover', event => { if ([...(event.dataTransfer?.types || [])].includes('Files')) event.preventDefault(); });
-document.addEventListener('dragleave', event => { if (![...(event.dataTransfer?.types || [])].includes('Files')) return; dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) $('dropOverlay').classList.add('hidden'); });
+document.addEventListener('dragleave', event => { if (event.target.closest?.('[data-printer-id]') || ![...(event.dataTransfer?.types || [])].includes('Files')) return; dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) $('dropOverlay').classList.add('hidden'); });
 document.addEventListener('drop', event => {
   if (![...(event.dataTransfer?.types || [])].includes('Files')) return;
   event.preventDefault(); dragDepth = 0; $('dropOverlay').classList.add('hidden'); queueFiles([...event.dataTransfer.files]);
@@ -888,7 +891,8 @@ async function runUpload(job) {
       }
     }
     if (!job.canceled && job.offset === job.file.size) {
-      await socketAck('upload-complete', { transferId: job.id }, uploadSocket(job)); job.state = 'اكتمل'; renderTransfers();
+      const completed=await socketAck('upload-complete', { transferId: job.id }, uploadSocket(job)); job.state = 'اكتمل'; renderTransfers();
+      if (completed?.fileId && typeof job.onComplete==='function') job.onComplete({id:completed.fileId,name:job.name,size:job.file.size});
       setTimeout(() => { transfers.delete(job.id); renderTransfers(); }, 5000);
     }
   } catch (error) {
@@ -926,7 +930,7 @@ $('exportBtn').onclick = () => {
 };
 function addVideo(label, stream, local = false, peerId = '') {
   if (!local && peerId && remoteMediaElements.has(peerId)) {
-    const existing = remoteMediaElements.get(peerId); existing.srcObject = stream; existing.title = label; return existing;
+    const existing = remoteMediaElements.get(peerId); existing.srcObject = stream; existing.title = label; requestRemotePlayback(existing, false); return existing;
   }
   const video = document.createElement('video');
   video.autoplay = true; video.playsInline = true; video.muted = local || Boolean(peerId); video.srcObject = stream; video.title = label;
@@ -936,6 +940,7 @@ function addVideo(label, stream, local = false, peerId = '') {
   if (!local) requestRemotePlayback(video, false);
   return video;
 }
+const remoteStreams = new Map();
 function requestRemotePlayback(element, isAudio) {
   try {
     const result = element.play();
@@ -1092,16 +1097,32 @@ function makePeer(id, offer, transport = null) {
   localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
   pc.onicecandidate = event => { if (event.candidate && activeCallId) channel?.emit('signal', { to: id, callId: activeCallId, candidate: event.candidate }); };
   pc.ontrack = event => {
-    const stream = event.streams[0] || new MediaStream([event.track]);
+    let stream = remoteStreams.get(id);
+    if (!stream) { stream = event.streams?.[0] || new MediaStream(); remoteStreams.set(id, stream); }
+    if (!stream.getTracks().some(track => track.id === event.track.id)) stream.addTrack(event.track);
     if (event.track.kind === 'audio') {
       let audio = document.querySelector(`audio[data-peer="${CSS.escape(String(id))}"]`);
       if (!audio) { audio = document.createElement('audio'); audio.autoplay = true; audio.dataset.peer = id; $('audioNodes').append(audio); }
       audio.srcObject = new MediaStream([event.track]);
       requestRemotePlayback(audio, true);
-    } else if (event.track.kind === 'video') addVideo('مشارك', stream, false, id);
+      event.track.onunmute = () => requestRemotePlayback(audio, true);
+    } else if (event.track.kind === 'video') {
+      const peer = [...discoveredPeers.values()].find(item => item.remoteSessionId === id);
+      const member = currentMembers.find(item => item.id === id);
+      const video = addVideo(peer?.name || member?.name || 'مشارك', stream, false, id);
+      event.track.onunmute = () => requestRemotePlayback(video, false);
+    }
+  };
+  pc.oniceconnectionstatechange = () => {
+    if (pc.iceConnectionState === 'failed') {
+      $('callStatus').textContent = 'تعذر وصول الوسائط للطرف الآخر عبر الشبكة المحلية.';
+      toast('لم يكتمل مسار الفيديو/الصوت. تأكد أن الجهازين على شبكة تسمح باتصالات UDP بينهما.');
+    } else if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+      $('callStatus').textContent = 'تم ربط الوسائط بالطرف الآخر';
+    }
   };
   pc.onconnectionstatechange = () => {
-    if (pc.connectionState === 'connected') $('callStatus').textContent = 'المكالمة متصلة';
+    if (pc.connectionState === 'connected' && pc.iceConnectionState !== 'failed') $('callStatus').textContent = 'اتصال الفيديو والصوت نشط';
     if (pc.connectionState === 'failed') toast('تعذر إنشاء اتصال مباشر؛ تحقق من السماح بحركة UDP بين الأجهزة.');
   };
   if (offer) pc.createOffer().then(description => pc.setLocalDescription(description)).then(() => {
@@ -1112,6 +1133,7 @@ function makePeer(id, offer, transport = null) {
 function removeCallPeer(id) {
   const pc = peers.get(id); if (pc) { pc.close(); peers.delete(id); }
   deferredDescriptions.delete(id); deferredCandidates.delete(id); signalSockets.delete(id);
+  remoteStreams.delete(id);
   remoteMediaElements.delete(id);
   document.querySelectorAll(`[data-peer="${CSS.escape(String(id))}"]`).forEach(node => node.remove());
 }
@@ -1214,7 +1236,7 @@ function closeCall(notify = true) {
     else if (callPeerId) (callTransport || socket)?.emit('signal', { to: callPeerId, description: { type: 'call-end', callId: endedCallId } });
   }
   for (const peer of peers.values()) peer.close();
-  peers.clear(); deferredDescriptions.clear(); deferredCandidates.clear(); signalSockets.clear(); callTransport = null; callPeerId = null; callOwnerId = null; activeCallId = null;
+  peers.clear(); deferredDescriptions.clear(); deferredCandidates.clear(); signalSockets.clear(); remoteStreams.clear(); callTransport = null; callPeerId = null; callOwnerId = null; activeCallId = null;
   localStream?.getTracks().forEach(track => track.stop()); localStream = null; callMode = null;
   document.querySelectorAll('#videoGrid video, #audioNodes audio').forEach(element => { try { element.pause(); } catch (_) {} element.srcObject = null; });
   $('callPanel').classList.add('hidden'); $('audioNodes').innerHTML = '';

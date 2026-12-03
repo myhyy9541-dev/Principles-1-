@@ -77,26 +77,66 @@ async function publishPrinterList(data, source) {
     source.emit('print-list',{requesterClientId:data.requesterClientId,requesterSessionId:data.requesterSessionId,requestId:data.requestId,printers});
   } catch (_) { source.emit('print-list',{requesterClientId:data.requesterClientId,requesterSessionId:data.requesterSessionId,requestId:data.requestId,printers:[]}); }
 }
-async function requestRemotePrint(message) {
+async function requestRemotePrint(message, preferredTarget = null, preferredPrinter = null) {
   if (!connected && connectionMode==='host') throw new Error('اتصل بغرفة المضيف أولاً.');
   if (Number(message.size||0)>32*1024*1024) throw new Error('الطباعة عن بُعد تقبل ملفات حتى 32 ميغابايت حالياً.');
   const targets=activePrintTargets();
   if (!targets.length) throw new Error('لا يوجد مستخدم متصل يمكنه مشاركة طابعة الآن.');
-  const target=await choosePrinterOption('اختيار جهاز الطباعة','اختر جهازاً يشارك طابعة عبر واصل.',targets,'عرض الطابعات');
+  const target=preferredTarget ? targets.find(item=>item.id===preferredTarget.id) : await choosePrinterOption('اختيار جهاز الطباعة','اختر جهازاً يشارك طابعة عبر واصل.',targets,'عرض الطابعات');
   if (!target) return;
   const transport=printTransport(target.id); if (!transport?.connected) throw new Error('انقطع اتصال الجهاز المحدد.');
-  const requestId=crypto.randomUUID(), listPromise=waitForPrinterList(requestId);
-  transport.emit('print-list-request',{targetClientId:target.id,requestId});
-  const printers=await listPromise;
-  if (!printers?.length) throw new Error(`${target.name} لم يفعّل مشاركة أي طابعة في إعدادات واصل.`);
-  const printer=await choosePrinterOption('اختيار الطابعة',`الطابعات التي يشاركها ${target.name}:`,printers,'اختيار للطباعة');
+  let printer=preferredPrinter;
+  if (!printer) {
+    const requestId=crypto.randomUUID(), listPromise=waitForPrinterList(requestId);
+    transport.emit('print-list-request',{targetClientId:target.id,requestId});
+    const printers=await listPromise;
+    if (!printers?.length) throw new Error(`${target.name} لم يفعّل مشاركة أي طابعة في إعدادات واصل.`);
+    printer=await choosePrinterOption('اختيار الطابعة',`الطابعات التي يشاركها ${target.name}:`,printers,'اختيار للطباعة');
+  }
   if (!printer) return;
-  const fileHost=connectionMode==='direct'?'127.0.0.1':(currentHost?.address||'');
+  const fileHost=connectionMode==='direct'?'127.0.0.1':(hostMode?hostFileAddress:(currentHost?.address||''));
   const filePort=connectionMode==='direct'?43822:(currentHost?.filePort||43822);
   if (!fileHost) throw new Error('تعذر تحديد مضيف الملف.');
   transport.emit('print-offer',{targetClientId:target.id,fileId:message.id,printerId:printer.id,fileHost,filePort});
-  toast(`أُرسل طلب الطباعة إلى ${target.name}؛ ستظهر الموافقة على جهازه عند أول استخدام.`);
+  toast(`أُرسل «${message.name||'الملف'}» إلى طابعة ${printer.name} لدى ${target.name}. ستظهر الموافقة على جهازه إذا كانت هذه أول مرة.`);
 }
+
+function queueFileForPrinter(file,targetId,printerId,printerName,ownerName) {
+  if (!file || !targetId || !printerId) return;
+  if (file.size>32*1024*1024) return toast('الطباعة المشتركة تقبل ملفات حتى 32 ميغابايت.');
+  const extension=file.name.split('.').pop().toLowerCase();
+  if (!['pdf','doc','docx','xls','xlsx','ppt','pptx','png','jpg','jpeg','gif','txt'].includes(extension)) return toast('نوع الملف غير مدعوم للطباعة المشتركة.');
+  if (!connected) return toast('انتظر اتصال واصل قبل إرسال ملف للطباعة.');
+  const targetOverride={channel:'direct',toId:targetId};
+  const jobs=queueFiles([file],false,targetOverride);
+  if (!jobs?.length) return;
+  const target={id:targetId,name:ownerName||'مستخدم'},printer={id:printerId,name:printerName||'طابعة'};
+  jobs[0].onComplete=message=>requestRemotePrint(message,target,printer).catch(error=>toast(`تعذر إرسال مهمة الطباعة: ${error.message}`));
+  toast(`جارٍ رفع «${file.name}» إلى جهاز ${target.name} للطباعة…`);
+}
+
+let selectedPrinterDrop=null;
+const printerFileInput=$('monitorPrinterFileInput');
+if (printerFileInput) printerFileInput.onchange=event=>{
+  const file=event.target.files?.[0],selected=selectedPrinterDrop;
+  event.target.value='';selectedPrinterDrop=null;
+  if(file&&selected)queueFileForPrinter(file,selected.owner,selected.id,selected.name,selected.ownerName);
+};
+$('monitorPrinters')?.addEventListener('click',event=>{
+  const card=event.target.closest('[data-printer-id]');if(!card)return;
+  selectedPrinterDrop={owner:card.dataset.owner,id:card.dataset.printerId,name:card.dataset.printerName,ownerName:card.dataset.ownerName};
+  printerFileInput?.click();
+});
+$('monitorPrinters')?.addEventListener('dragover',event=>{if([...(event.dataTransfer?.types||[])].includes('Files')&&event.target.closest('[data-printer-id]'))event.preventDefault();});
+$('monitorPrinters')?.addEventListener('dragenter',event=>{const card=event.target.closest('[data-printer-id]');if(card&&[...(event.dataTransfer?.types||[])].includes('Files')){event.preventDefault();card.classList.add('drag-over');}});
+$('monitorPrinters')?.addEventListener('dragleave',event=>{const card=event.target.closest('[data-printer-id]');if(card&&!card.contains(event.relatedTarget))card.classList.remove('drag-over');});
+$('monitorPrinters')?.addEventListener('drop',event=>{
+  const card=event.target.closest('[data-printer-id]');if(!card||![...(event.dataTransfer?.types||[])].includes('Files')||!event.dataTransfer?.files?.length)return;
+  event.preventDefault();event.stopPropagation();
+  card.classList.remove('drag-over');
+  const file=event.dataTransfer.files[0];
+  queueFileForPrinter(file,card.dataset.owner,card.dataset.printerId,card.dataset.printerName,card.dataset.ownerName);
+});
 
 async function receivePrintOffer(offer, source) {
   let result={ok:false,status:''};
