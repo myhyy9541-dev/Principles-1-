@@ -15,7 +15,7 @@ const HISTORY_PAGE_SIZE = 200, IMAGE_PREVIEW_MAX_BYTES = 8 * 1024 * 1024;
 let myName = localStorage.getItem('wasel-name') || 'مستخدم';
 let clientId = localStorage.getItem('wasel-client-id');
 if (!clientId) { clientId = `w${crypto.randomUUID().replaceAll('-', '')}`; localStorage.setItem('wasel-client-id', clientId); }
-let connected = false, connecting = false, hostMode = false, currentHost = null, hostFileAddress = '';
+let connected = false, connecting = false, sendingMessage = false, hostMode = false, currentHost = null, hostFileAddress = '';
 let pendingFile = null, localStream = null, callMode = null, currentMembers = [], socket = null;
 let connectionMode = localStorage.getItem('wasel-connection-mode') || 'direct', p2pActive = false, localPeerSocket = null, selfFileAddress = '127.0.0.1';
 const MANUAL_PROTOCOL_TTL_MS = 30 * 60 * 1000;
@@ -29,6 +29,11 @@ if (protocolPolicy !== 'manual' || !['direct','host'].includes(manualProtocolMod
 const discoveredPresence = new Map();
 let autoProtocolCandidate = '', autoProtocolCandidateAt = 0;
 const peerSockets = new Map(), discoveredPeers = new Map(), signalSockets = new Map(), peerConnectErrors = new Map();
+let localServerMembers = [];
+function directPeerTransport(peerId) {
+  return window.WaselNetworkRouting.directPeerTransport(peerId, peerSockets, localPeerSocket, localServerMembers);
+}
+function directPeerConnected(peerId) { return Boolean(directPeerTransport(peerId)); }
 if (!['direct', 'host'].includes(connectionMode)) connectionMode = 'direct';
 let appSettings = { networkInterface: 'auto', discoveryIntervalMs: 1800, autoConnect: true, openAtLogin: false, theme: 'light', defaultSaveDirectory: '', soundNotifications: true, sharePrinters: false, sharedPrinterIds: [] };
 let discoveredRoom = null, discoveredRoomLastSeen = 0, networkSettingsView = null;
@@ -357,7 +362,7 @@ function markVisibleRead(messages) {
   const pending = new Map();
   for (const message of messages) {
     if (message.senderClientId === clientId || message.channel === 'general' || message.channel === 'broadcast' || (message.readBy || []).includes(clientId)) continue;
-    const source = connectionMode === 'direct' ? peerSockets.get(message.senderClientId)?.socket : socket;
+    const source = connectionMode === 'direct' ? directPeerTransport(message.senderClientId) : socket;
     if (!source?.connected) continue;
     message.readBy ||= []; message.readBy.push(clientId);
     if (!pending.has(source)) pending.set(source, []);
@@ -485,15 +490,15 @@ function refreshPeerContacts() {
     let item = contacts.find(contact => contact.clientId === peer.clientId);
     if (!item) { item = { clientId: peer.clientId, name: peer.name || 'مستخدم', online: false }; contacts.push(item); }
     item.name = peer.name || item.name || 'مستخدم';
-    item.online = Boolean(peerSockets.get(peer.clientId)?.socket.connected);
+    item.online = directPeerConnected(peer.clientId);
   }
   renderChatOptions(); renderPeerMembers();
 }
 function renderPeerMembers() {
-  const online = [...discoveredPeers.values()].filter(peer => peerSockets.get(peer.clientId)?.socket.connected);
-  currentMembers = online.map(peer => ({ id: peer.remoteSessionId || peer.clientId, clientId: peer.clientId, name: peer.name || 'مستخدم' }));
+  const online = [...discoveredPeers.values()].filter(peer => directPeerConnected(peer.clientId));
+  currentMembers = online.map(peer => ({ id: peer.remoteSessionId || localServerMembers.find(member => member.clientId === peer.clientId)?.id || peer.clientId, clientId: peer.clientId, name: peer.name || 'مستخدم' }));
   $('memberCount').textContent = online.length;
-  $('members').innerHTML = [...discoveredPeers.values()].map(peer => `<button class="member member-button" data-chat="user:${escapeHtml(peer.clientId)}"><span class="avatar">${escapeHtml((peer.name || 'م').slice(0, 1))}</span>${escapeHtml(peer.name || 'مستخدم')}<span class="${peerSockets.get(peer.clientId)?.socket.connected ? 'green-dot' : 'offline-mark'}"></span></button>`).join('');
+  $('members').innerHTML = [...discoveredPeers.values()].map(peer => `<button class="member member-button" data-chat="user:${escapeHtml(peer.clientId)}"><span class="avatar">${escapeHtml((peer.name || 'م').slice(0, 1))}</span>${escapeHtml(peer.name || 'مستخدم')}<span class="${directPeerConnected(peer.clientId) ? 'green-dot' : 'offline-mark'}"></span></button>`).join('');
   document.querySelectorAll('#members [data-chat]').forEach(button => button.onclick = () => selectChat(button.dataset.chat));
   renderMonitorMembers();
 }
@@ -502,8 +507,8 @@ function monitorOnlineUsers() {
   const users = new Map();
   if (connectionMode === 'direct') {
     for (const peer of discoveredPeers.values()) if (peer.clientId !== clientId) {
-      const connection = peerSockets.get(peer.clientId);
-      users.set(peer.clientId, { clientId: peer.clientId, name: peer.name || 'مستخدم', id: peer.remoteSessionId || peer.clientId, connected: Boolean(connection?.socket.connected), protocol: 'direct', presenceOnly: false, lastSeen: peer.lastSeen });
+      const localMember = localServerMembers.find(member => member.clientId === peer.clientId);
+      users.set(peer.clientId, { clientId: peer.clientId, name: peer.name || 'مستخدم', id: peer.remoteSessionId || localMember?.id || peer.clientId, connected: directPeerConnected(peer.clientId), protocol: 'direct', presenceOnly: false, lastSeen: peer.lastSeen });
     }
   } else {
     for (const user of currentMembers) if (user.clientId !== clientId) users.set(user.clientId, { clientId: user.clientId, name: user.name || 'مستخدم', id: user.id, connected: true, protocol: 'host', presenceOnly: false });
@@ -581,7 +586,7 @@ function refreshSharedPrinterDirectory(force = false) {
   const onlineIds = new Set(users.filter(user => user.connected).map(user => user.clientId));
   for (const id of sharedPrinterDirectory.keys()) if (!onlineIds.has(id)) { sharedPrinterDirectory.delete(id); sharedPrinterStates.delete(id); }
   for (const user of users) {
-    const transport = connectionMode === 'direct' ? peerSockets.get(user.clientId)?.socket : socket;
+    const transport = connectionMode === 'direct' ? directPeerTransport(user.clientId) : socket;
     if (!transport?.connected) continue;
     sharedPrinterStates.set(user.clientId, 'loading');
     const requestId = `directory-${windowInfo.id}-${user.clientId}-${Date.now()}`;
@@ -656,7 +661,22 @@ function handleEvent(event, data, source = socket) {
       } else if (chat === currentChat) renderMessages();
       break;
     }
-    case 'members': if (connectionMode !== 'direct' || source === localPeerSocket) renderMembers(data); break;
+    case 'members':
+      if (connectionMode !== 'direct') renderMembers(data);
+      else if (source === localPeerSocket) {
+        localServerMembers = Array.isArray(data) ? data : [];
+        for (const member of localServerMembers) {
+          if (!member?.clientId || member.clientId === clientId) continue;
+          let peer = discoveredPeers.get(member.clientId);
+          if (!peer) {
+            peer = { clientId: member.clientId, name: member.name || 'مستخدم', address: '', port: 43823, filePort: 43822 };
+            discoveredPeers.set(member.clientId, peer);
+          }
+          peer.name = member.name || peer.name || 'مستخدم'; peer.remoteSessionId = member.id; peer.lastSeen = Date.now();
+        }
+        renderPeerMembers(); refreshPeerContacts(); renderMonitorPrinters();
+      }
+      break;
     case 'system-message': {
       addMessage({ type: 'system', text: data.text });
       if (/انضم|غادر/.test(data?.text || '')) {
@@ -728,7 +748,7 @@ function bindPeerSocket(peerSocket, peer = null, local = false) {
   });
   peerSocket.on('disconnect', () => {
     forgetHistorySource(peerSocket);
-    if (local) handleEvent('disconnect', {}, peerSocket);
+    if (local) { localServerMembers = []; handleEvent('disconnect', {}, peerSocket); renderPeerMembers(); }
     else { refreshPeerContacts(); renderMonitorPrinters(); }
   });
   peerSocket.on('connect_error', error => {
@@ -753,7 +773,7 @@ function bindPeerSocket(peerSocket, peer = null, local = false) {
   }
 }
 function connectPeer(peer) {
-  if (!p2pActive || connectionMode !== 'direct' || !peer?.clientId || peer.clientId === clientId) return;
+  if (!p2pActive || connectionMode !== 'direct' || !peer?.clientId || !peer.address || peer.clientId === clientId) return;
   const previous = peerSockets.get(peer.clientId);
   if (previous?.socket.connected) return;
   if (previous && previous.info.address === peer.address && previous.socket.active) return;
@@ -829,31 +849,101 @@ async function chooseProtocol(choice,broadcast=true) {
   if(!['direct','host'].includes(choice))return;
   protocolPolicy='manual';manualProtocolMode=choice;manualProtocolUntil=Date.now()+MANUAL_PROTOCOL_TTL_MS;
   localStorage.setItem('wasel-protocol-policy','manual');localStorage.setItem('wasel-manual-protocol-mode',choice);localStorage.setItem('wasel-manual-protocol-until',String(manualProtocolUntil));
-  syncProtocolSelector();if(broadcast)appChannel.postMessage({type:'protocol-choice',choice,until:manualProtocolUntil,from:windowInfo.id});
-  await setConnectionMode(choice);
+  syncProtocolSelector();
+  const applied = await setConnectionMode(choice);
+  if (applied && broadcast) appChannel.postMessage({type:'protocol-choice',choice,until:manualProtocolUntil,from:windowInfo.id});
 }
 window.wasel.onPresenceFound(presence=>{
   if(!presence?.clientId||presence.clientId===clientId||!['direct','host'].includes(presence.mode))return;
   discoveredPresence.set(presence.clientId,{...presence,seenAt:Date.now()});evaluateAutoProtocol();renderMonitorMembers();renderMonitorPrinters();
 });
-async function setConnectionMode(mode, announce = true) {
-  if (!['direct', 'host'].includes(mode)) return;
-  if(mode===connectionMode){publishPresenceProfile();syncProtocolSelector();return;}
-  connectionMode = mode; localStorage.setItem('wasel-connection-mode', mode);
-  closeCall(); if (!['workspace','private'].includes(windowInfo.role)) currentChat = 'general';
-  if (announce) appChannel.postMessage({ type: 'connection-mode', mode, from: windowInfo.id });
-  if (mode === 'direct') {
-    if (socket && socket !== localPeerSocket) { socket.disconnect(); socket = null; }
-    connected = false; connecting = false; currentHost = null;
-    await startPeerMode();
-  } else {
-    await stopPeerMode(); connected = false; connecting = false; currentHost = null;
-    $('createRoom').textContent = '＋ إنشاء غرفة جديدة';
-    $('connectionText').textContent = 'بانتظار مضيف مؤقت على الشبكة…';
-    if (hostMode) connect('127.0.0.1', 43821, 43822);
-    else if (discoveredRoom && appSettings.autoConnect) connect(discoveredRoom.address, discoveredRoom.port, discoveredRoom.filePort);
+let protocolSwitchInProgress = false;
+let queuedConnectionMode = null;
+async function waitForSocket(socketToCheck, timeoutMs = 7000) {
+  const deadline = Date.now() + timeoutMs;
+  while (socketToCheck && Date.now() < deadline) {
+    if (socketToCheck.connected) return true;
+    await new Promise(resolve => setTimeout(resolve, 100));
   }
-  publishPresenceProfile();syncProtocolSelector();renderChatOptions(); renderMessages();
+  return Boolean(socketToCheck?.connected);
+}
+async function waitForDirectReady(localSocket, timeoutMs = 7000, requirePeer = false) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (localSocket?.connected && (!requirePeer || [...discoveredPeers.keys()].some(peerId => peerId !== clientId && directPeerConnected(peerId)))) return true;
+    await new Promise(resolve => setTimeout(resolve, 150));
+  }
+  return Boolean(localSocket?.connected && (!requirePeer || [...discoveredPeers.keys()].some(peerId => peerId !== clientId && directPeerConnected(peerId))));
+}
+async function setConnectionMode(mode, announce = true) {
+  if (!['direct', 'host'].includes(mode)) return false;
+  if (protocolSwitchInProgress) { queuedConnectionMode = { mode, announce }; return false; }
+  if (mode === connectionMode) { publishPresenceProfile(); syncProtocolSelector(); return true; }
+  if (callMode || startingCall || acceptingCall) {
+    if (protocolPolicy === 'manual') { manualProtocolMode = connectionMode; localStorage.setItem('wasel-manual-protocol-mode', connectionMode); }
+    syncProtocolSelector(); toast('سيبقى البروتوكول الحالي أثناء المكالمة؛ أنهِها ثم غيّر الاتصال.'); return false;
+  }
+  protocolSwitchInProgress = true;
+  const previousMode = connectionMode, previousSocket = socket, previousHost = currentHost;
+  let nextSocket = null, ready = false;
+  try {
+    connectionMode = mode; connected = false; connecting = false;
+    if (!['workspace', 'private'].includes(windowInfo.role)) currentChat = 'general';
+    if (mode === 'direct') {
+      // Keep the host socket alive while the local P2P listener is brought up.
+      socket = null;
+      await startPeerMode();
+      nextSocket = localPeerSocket;
+      const requirePeer = protocolPolicy === 'auto' && Boolean(previousSocket?.connected);
+      ready = await waitForDirectReady(nextSocket, 7000, requirePeer);
+      if (!ready) throw new Error(requirePeer ? 'لم يتصل أي جهاز عبر P2P؛ استمر الاتصال السابق' : 'لم يستجب اتصال P2P المحلي');
+      if (previousSocket && previousSocket !== nextSocket) previousSocket.disconnect();
+      socket = nextSocket; currentHost = null; connecting = false; connected = Boolean(nextSocket.connected);
+    } else {
+      const target = hostMode ? { address: '127.0.0.1', port: 43821, filePort: 43822 } : discoveredRoom;
+      socket = null;
+      if (target) {
+        connect(target.address, target.port, target.filePort, false);
+        nextSocket = socket;
+        ready = await waitForSocket(nextSocket);
+        if (!ready) throw new Error('تعذر الاتصال بالمضيف؛ استمر اتصال P2P الحالي');
+        await stopPeerMode();
+        socket = nextSocket; currentHost = { address: target.address, port: target.port, filePort: target.filePort };
+        connected = Boolean(nextSocket.connected); connecting = false;
+      } else {
+        await stopPeerMode();
+        socket = null; currentHost = null; connected = false;
+        $('createRoom').textContent = '＋ إنشاء غرفة مؤقتة';
+        $('connectionText').textContent = 'بانتظار مضيف مؤقت على الشبكة…';
+      }
+    }
+    localStorage.setItem('wasel-connection-mode', mode);
+    if (announce) appChannel.postMessage({ type: 'connection-mode', mode, from: windowInfo.id });
+    publishPresenceProfile(); syncProtocolSelector(); renderChatOptions(); renderMessages();
+    return true;
+  } catch (error) {
+    if (mode === 'direct') {
+      await stopPeerMode();
+      socket = previousSocket; currentHost = previousHost; connected = Boolean(previousSocket?.connected);
+    } else {
+      if (nextSocket && nextSocket !== localPeerSocket) nextSocket.disconnect();
+      socket = localPeerSocket || previousSocket; currentHost = previousHost;
+      connected = Boolean(socket?.connected); connecting = false;
+    }
+    connectionMode = previousMode; localStorage.setItem('wasel-connection-mode', previousMode);
+    connecting = false;
+    if (protocolPolicy === 'manual') { manualProtocolMode = previousMode; localStorage.setItem('wasel-manual-protocol-mode', previousMode); }
+    publishPresenceProfile(); syncProtocolSelector();
+    const message = `تعذر تبديل البروتوكول؛ أبقينا الاتصال السابق. ${error.message}`;
+    $('connectionText').textContent = message; renderChatOptions(); renderMessages();
+    if (previousMode === 'direct') renderPeerMembers();
+    if (protocolPolicy === 'manual') toast(message);
+    return false;
+  } finally {
+    protocolSwitchInProgress = false;
+    const queued = queuedConnectionMode; queuedConnectionMode = null;
+    if (queued && queued.mode !== connectionMode) setTimeout(() => setConnectionMode(queued.mode, queued.announce), 0);
+  }
 }
 appChannel.addEventListener('message', event => {
   const data = event.data || {};
@@ -902,6 +992,7 @@ setInterval(() => {
   let changed = false;
   for (const [id, peer] of discoveredPeers) if (Date.now() - (peer.lastSeen || 0) > ttl) {
     const item = peerSockets.get(id);
+    if (localServerMembers.some(member => member.clientId === id)) { peer.lastSeen = Date.now(); continue; }
     if (item?.socket.connected) { peer.lastSeen = Date.now(); continue; }
     if (item?.socket) { forgetHistorySource(item.socket); item.socket.disconnect(); }
     peerSockets.delete(id); discoveredPeers.delete(id); changed = true;
@@ -927,33 +1018,36 @@ window.wasel.onRoomStarted(data => {
 });
 window.wasel.onNotice(message => toast(message));
 $('createRoom').onclick = async () => {
-  if (connectionMode !== 'host') await setConnectionMode('host');
+  const previousMode = connectionMode;
+  if (connectionMode !== 'host' && !(await setConnectionMode('host'))) return;
   const button = $('createRoom');
   socket?.disconnect(); socket = null; connected = false; connecting = false; hostMode = true;
   button.disabled = true; button.textContent = 'جارٍ إنشاء الغرفة…';
   try {
     const result = await window.wasel.startRoom();
-    if (!result.ok) { hostMode = false; toast(result.error || 'تعذر إنشاء الغرفة'); button.disabled = false; button.textContent = '＋ إنشاء غرفة جديدة'; return; }
+    if (!result.ok) { hostMode = false; toast(result.error || 'تعذر إنشاء الغرفة'); button.disabled = false; button.textContent = '＋ إنشاء غرفة جديدة'; if (previousMode === 'direct') await setConnectionMode('direct'); return; }
     button.textContent = 'الغرفة تعمل على هذا الجهاز';
     toast('تم إنشاء الغرفة؛ تأكد من اتصال بقية الأجهزة بالشبكة نفسها.');
   } catch (error) {
-    hostMode = false; toast(`تعذر إنشاء الغرفة: ${error.message}`); button.disabled = false; button.textContent = '＋ إنشاء غرفة جديدة';
+    hostMode = false; toast(`تعذر إنشاء الغرفة: ${error.message}`); button.disabled = false; button.textContent = '＋ إنشاء غرفة جديدة'; if (previousMode === 'direct') await setConnectionMode('direct');
   }
 };
-function sendText() {
+async function sendText() {
   const input = $('messageInput');
   const text = input.value.trim();
-  if (!text) return;
+  if (!text || sendingMessage) return;
   if (!connected) return toast('انتظر اتصال الجهاز بالمضيف');
   const target = selectedTarget();
   let transport = socket;
-  if (connectionMode === 'direct' && target.toId) {
-    const targetSocket = peerSockets.get(target.toId)?.socket;
-    transport = targetSocket?.connected ? targetSocket : localPeerSocket;
-  }
+  if (connectionMode === 'direct' && target.toId) transport = directPeerTransport(target.toId);
   if (!transport?.connected) return toast('تعذر الاتصال بالطرف؛ انتظر إعادة اكتشافه.');
-  transport.emit('chat', { text, ...target });
-  input.value = ''; input.style.height = 'auto';
+  sendingMessage = true; $('sendBtn').disabled = true;
+  try {
+    await socketAck('chat', { text, ...target }, transport);
+    if (input.value.trim() === text) { input.value = ''; input.style.height = 'auto'; }
+  } catch (error) {
+    toast(`لم يؤكد الجهاز استلام الرسالة؛ بقي النص لإعادة المحاولة. ${error.message}`);
+  } finally { sendingMessage = false; $('sendBtn').disabled = false; }
 }
 function selectedTarget() {
   if (currentChat === 'general') return { channel: 'general' };
@@ -1047,16 +1141,13 @@ function renderTransfers() {
   document.querySelectorAll('[data-cancel]').forEach(button => button.onclick = () => { const job = transfers.get(button.dataset.cancel); if (job) { job.canceled = true; job.resume?.(); job.waitResolve?.(); job.resume = null; job.waitResolve = null; uploadSocket(job)?.emit('upload-cancel', { transferId: job.id }); transfers.delete(job.id); renderTransfers(); } });
 }
 function uploadSocket(job) {
-  if (connectionMode === 'direct' && job?.target?.toId) {
-    const peer = peerSockets.get(job.target.toId)?.socket;
-    return peer?.connected ? peer : localPeerSocket;
-  }
+  if (connectionMode === 'direct' && job?.target?.toId) return directPeerTransport(job.target.toId);
   return socket;
 }
 function socketAck(event, payload, transport = socket) {
   return new Promise((resolve, reject) => {
     if (!transport?.connected) return reject(new Error('انقطع الاتصال'));
-    const timer = setTimeout(() => reject(new Error('انتهت مهلة الرفع')), 30000);
+    const timer = setTimeout(() => reject(new Error('انتهت مهلة انتظار تأكيد الخادم')), 30000);
     transport.emit(event, payload, response => { clearTimeout(timer); if (response?.ok) resolve(response); else reject(new Error(response?.error || 'تعذر إكمال النقل')); });
   });
 }
@@ -1131,7 +1222,10 @@ $('newGroupBtn').onclick = async () => {
 };
 $('broadcastBtn').onclick = $('broadcastHere').onclick = async () => {
   const text = await showDialog('رسالة بث للجميع', 'اكتب الرسالة التي ستصل إلى المستخدمين المتصلين في الشبكة:', { multiline: true, confirmText: 'بث الرسالة' });
-  if (text?.trim()) socket?.emit('broadcast', { text: text.trim() });
+  if (text?.trim()) {
+    try { await socketAck('broadcast', { text: text.trim() }, socket); toast('تم حفظ رسالة البث وإرسالها إلى الأجهزة المتصلة.'); }
+    catch (error) { toast(`لم تُرسل رسالة البث: ${error.message}`); }
+  }
 };
 $('searchBtn').onclick = () => { $('searchBar').classList.toggle('hidden'); $('searchInput').focus(); };
 $('searchInput').oninput = event => { searchTerm = event.target.value.trim(); renderMessages(); };
@@ -1181,8 +1275,8 @@ function showCallPanel(mode) {
 }
 function onlineCallTargets() {
   if (connectionMode === 'direct') return [...discoveredPeers.values()]
-    .filter(peer => peer.clientId !== clientId && peerSockets.get(peer.clientId)?.socket.connected && peer.remoteSessionId)
-    .map(peer => ({ clientId: peer.clientId, name: peer.name || 'مستخدم', id: peer.remoteSessionId }));
+    .filter(peer => peer.clientId !== clientId && directPeerConnected(peer.clientId) && (peer.remoteSessionId || localServerMembers.find(member => member.clientId === peer.clientId)?.id))
+    .map(peer => ({ clientId: peer.clientId, name: peer.name || 'مستخدم', id: peer.remoteSessionId || localServerMembers.find(member => member.clientId === peer.clientId)?.id }));
   return currentMembers.filter(user => user.clientId !== clientId).map(user => ({ clientId: user.clientId, name: user.name || 'مستخدم', id: user.id }));
 }
 function chooseCallRecipients(mode) {
@@ -1230,14 +1324,15 @@ async function startCall(mode, initiator = true, incomingTransport = null, selec
     if (!connected) return toast('جارٍ تجهيز اتصال الشبكة؛ أعد الدعوة بعد لحظات.');
     let directTarget = null;
     if (connectionMode === 'direct' && initiator) {
-      directTarget = peerSockets.get(selectedTargets[0]?.clientId || (currentChat.startsWith('user:') ? currentChat.slice(5) : ''));
       const targetId = selectedTargets[0]?.clientId || (currentChat.startsWith('user:') ? currentChat.slice(5) : '');
       const peer = discoveredPeers.get(targetId);
-      if (!directTarget?.socket.connected && peer) { connectPeer(peer); }
+      if (!directPeerTransport(targetId) && peer) connectPeer(peer);
       const peerDeadline = Date.now() + 8000;
-      while ((!peerSockets.get(targetId)?.socket.connected || !peerSockets.get(targetId)?.remoteSessionId) && Date.now() < peerDeadline) await new Promise(resolve => setTimeout(resolve,200));
-      directTarget = peerSockets.get(targetId);
-      if (!directTarget?.socket.connected || !directTarget.remoteSessionId) return toast('الطرف لم يكتمل اتصاله بعد؛ انتظر ظهوره متصلاً ثم أعد المحاولة.');
+      const remoteSessionId = () => peer?.remoteSessionId || localServerMembers.find(member => member.clientId === targetId)?.id;
+      while ((!directPeerTransport(targetId) || !remoteSessionId()) && Date.now() < peerDeadline) await new Promise(resolve => setTimeout(resolve,200));
+      const transport = directPeerTransport(targetId);
+      if (!transport || !remoteSessionId()) return toast('الطرف لم يكتمل اتصاله بعد؛ انتظر ظهوره متصلاً ثم أعد المحاولة.');
+      directTarget = { socket: transport, remoteSessionId: remoteSessionId(), info: { clientId: targetId } };
     }
     if (generation !== callGeneration) return;
     const acquiredStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: mode === 'video' ? { width: { ideal: 640, max: 1280 }, height: { ideal: 360, max: 720 }, frameRate: { ideal: 24, max: 30 } } : false });
@@ -1534,7 +1629,7 @@ async function loadSettings(openDialog = false) {
     flushPendingAutoSaves();
     applyTheme(appSettings.theme || 'light');
     syncProtocolSelector();publishPresenceProfile();
-    if (rememberedName && connectionMode === 'direct') startPeerMode();
+    if (connectionMode === 'direct') startPeerMode();
     if (openDialog) $('settingsDialog').showModal();
     else if (!rememberedName && windowInfo.role === 'monitor') $('settingsDialog').showModal();
     if (['workspace','private'].includes(windowInfo.role)) selectChat(currentChat);

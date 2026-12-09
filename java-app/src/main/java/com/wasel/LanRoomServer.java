@@ -48,8 +48,8 @@ public final class LanRoomServer implements AutoCloseable {
         next.addEventListener("join", Map.class, (client, data, ack) -> join(client, json(data)));
         next.addEventListener("history-before", Map.class, (client, data, ack) -> historyBefore(client, json(data)));
         next.addEventListener("history-chat", Map.class, (client, data, ack) -> historyChat(client, json(data)));
-        next.addEventListener("chat", Map.class, (client, data, ack) -> chat(client, json(data)));
-        next.addEventListener("broadcast", Map.class, (client, data, ack) -> broadcast(client, json(data)));
+        next.addEventListener("chat", Map.class, (client, data, ack) -> chat(client, json(data), ack));
+        next.addEventListener("broadcast", Map.class, (client, data, ack) -> broadcast(client, json(data), ack));
         next.addEventListener("create-group", Map.class, (client, data, ack) -> createGroup(client, json(data)));
         next.addEventListener("update-profile", Map.class, (client, data, ack) -> updateProfile(client, json(data)));
         next.addEventListener("mark-read", Map.class, (client, data, ack) -> markRead(client, json(data)));
@@ -121,17 +121,17 @@ public final class LanRoomServer implements AutoCloseable {
         }
     }
 
-    private void chat(SocketIOClient client, JsonObject raw) {
-        JsonObject user = peers.get(client.getSessionId()); if (user == null) return;
-        if (!withinRate(client, "chat", 40)) { send(client, "notice", "أرسلت رسائل بسرعة كبيرة؛ انتظر قليلاً ثم حاول مجدداً."); return; }
-        String text = text(raw, "text", "").strip(); if (text.isEmpty()) return;
+    private void chat(SocketIOClient client, JsonObject raw, com.corundumstudio.socketio.AckRequest ack) {
+        JsonObject user = peers.get(client.getSessionId()); if (user == null) { acknowledge(ack, false, "لم تنضم إلى الاتصال بعد."); return; }
+        if (!withinRate(client, "chat", 40)) { String error = "أرسلت رسائل بسرعة كبيرة؛ انتظر قليلاً ثم حاول مجدداً."; send(client, "notice", error); acknowledge(ack, false, error); return; }
+        String text = text(raw, "text", "").strip(); if (text.isEmpty()) { acknowledge(ack, false, "اكتب رسالة قبل الإرسال."); return; }
         text = text.substring(0, Math.min(MAX_MESSAGE_CHARS, text.length()));
         String channel = "general".equals(text(raw, "channel", "general")) ? "general" : "direct";
         String groupId = text(raw, "groupId", ""); String toId = text(raw, "toId", "");
         if (!groupId.isBlank()) {
-            if (!store.isGroupMember(groupId, text(user, "clientId", ""))) { send(client, "notice", "لا تملك صلاحية إرسال رسالة إلى هذه المجموعة."); return; }
+            if (!store.isGroupMember(groupId, text(user, "clientId", ""))) { String error = "لا تملك صلاحية إرسال رسالة إلى هذه المجموعة."; send(client, "notice", error); acknowledge(ack, false, error); return; }
         } else if ("direct".equals(channel) && (toId.isBlank() || toId.equals(text(user, "clientId", "")) || !store.hasContact(toId))) {
-            { send(client, "notice", "اختر مستخدماً آخر معروفاً للمضيف للمحادثة الخاصة."); return; }
+            String error = "اختر مستخدماً آخر معروفاً للمضيف للمحادثة الخاصة."; send(client, "notice", error); acknowledge(ack, false, error); return;
         }
         JsonObject message = new JsonObject(); message.addProperty("id", UUID.randomUUID().toString()); message.addProperty("type", "text"); message.addProperty("text", text);
         message.addProperty("user", text(user, "name", "مستخدم")); message.addProperty("senderId", client.getSessionId().toString()); message.addProperty("senderClientId", text(user, "clientId", "")); message.addProperty("channel", channel);
@@ -139,20 +139,28 @@ public final class LanRoomServer implements AutoCloseable {
         if (!groupId.isBlank()) message.addProperty("groupId", groupId);
         if ("general".equals(channel)) { JsonArray recipients = new JsonArray(); store.contacts().forEach(c -> recipients.add(c.getAsJsonObject().get("clientId").getAsString())); message.add("recipientIds", recipients); }
         message.addProperty("time", System.currentTimeMillis()); message.add("deliveredTo", new JsonArray()); message.add("readBy", new JsonArray());
-        try { store.addMessage(message); publishMessage(message); updateDeliveries(message); }
-        catch (IOException ex) { send(client, "notice", "تعذر حفظ الرسالة: " + ex.getMessage()); }
+        try {
+            store.addMessage(message); publishMessage(message); updateDeliveries(message);
+            acknowledge(ack, true, "", "messageId", text(message, "id", ""));
+        } catch (IOException ex) {
+            String error = "تعذر حفظ الرسالة: " + ex.getMessage(); send(client, "notice", error); acknowledge(ack, false, error);
+        }
     }
 
-    private void broadcast(SocketIOClient client, JsonObject raw) {
-        JsonObject user = peers.get(client.getSessionId()); if (user == null) return;
-        if (!withinRate(client, "chat", 40)) { send(client, "notice", "أرسلت رسائل بسرعة كبيرة؛ انتظر قليلاً ثم حاول مجدداً."); return; }
-        String text = text(raw, "text", "").strip(); if (text.isEmpty()) return;
+    private void broadcast(SocketIOClient client, JsonObject raw, com.corundumstudio.socketio.AckRequest ack) {
+        JsonObject user = peers.get(client.getSessionId()); if (user == null) { acknowledge(ack, false, "لم تنضم إلى الاتصال بعد."); return; }
+        if (!withinRate(client, "chat", 40)) { String error = "أرسلت رسائل بسرعة كبيرة؛ انتظر قليلاً ثم حاول مجدداً."; send(client, "notice", error); acknowledge(ack, false, error); return; }
+        String text = text(raw, "text", "").strip(); if (text.isEmpty()) { acknowledge(ack, false, "اكتب رسالة قبل الإرسال."); return; }
         JsonObject message = new JsonObject(); message.addProperty("id", UUID.randomUUID().toString()); message.addProperty("type", "text"); message.addProperty("text", text.substring(0, Math.min(MAX_MESSAGE_CHARS, text.length())));
         message.addProperty("user", text(user, "name", "مستخدم")); message.addProperty("senderId", client.getSessionId().toString()); message.addProperty("senderClientId", text(user, "clientId", "")); message.addProperty("channel", "broadcast");
         JsonArray recipients = new JsonArray(); store.contacts().forEach(c -> { String id = c.getAsJsonObject().get("clientId").getAsString(); if (!id.equals(text(user, "clientId", ""))) recipients.add(id); });
         message.add("recipientIds", recipients); message.addProperty("time", System.currentTimeMillis()); message.add("deliveredTo", new JsonArray()); message.add("readBy", new JsonArray());
-        try { store.addMessage(message); publishMessage(message); send(client, "chat-message", message); updateDeliveries(message); }
-        catch (IOException ex) { send(client, "notice", "تعذر حفظ رسالة البث: " + ex.getMessage()); }
+        try {
+            store.addMessage(message); publishMessage(message); send(client, "chat-message", message); updateDeliveries(message);
+            acknowledge(ack, true, "", "messageId", text(message, "id", ""));
+        } catch (IOException ex) {
+            String error = "تعذر حفظ رسالة البث: " + ex.getMessage(); send(client, "notice", error); acknowledge(ack, false, error);
+        }
     }
 
     private void createGroup(SocketIOClient client, JsonObject raw) {

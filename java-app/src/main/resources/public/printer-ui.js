@@ -59,10 +59,10 @@ function choosePrinterOption(title, description, options, confirmText='اختي�
 }
 
 function activePrintTargets() {
-  if (connectionMode==='direct') return [...discoveredPeers.values()].filter(peer=>peer.clientId!==clientId && peerSockets.get(peer.clientId)?.socket.connected).map(peer=>({id:peer.clientId,name:peer.name||'مستخدم'}));
+  if (connectionMode==='direct') return [...discoveredPeers.values()].filter(peer=>peer.clientId!==clientId && directPeerConnected(peer.clientId)).map(peer=>({id:peer.clientId,name:peer.name||'مستخدم'}));
   return currentMembers.filter(user=>user.clientId!==clientId).map(user=>({id:user.clientId,name:user.name||'مستخدم'}));
 }
-function printTransport(targetId) { return connectionMode==='direct' ? peerSockets.get(targetId)?.socket : socket; }
+function printTransport(targetId) { return connectionMode==='direct' ? directPeerTransport(targetId) : socket; }
 function waitForPrinterList(requestId, timeoutMs=12000) {
   return new Promise((resolve,reject)=>{
     const timer=setTimeout(()=>{pendingPrintListRequests.delete(requestId);reject(new Error('انتهت مهلة انتظار قائمة الطابعات.'));},timeoutMs);

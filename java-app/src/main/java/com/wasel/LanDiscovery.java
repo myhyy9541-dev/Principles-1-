@@ -147,6 +147,9 @@ public final class LanDiscovery implements AutoCloseable {
         result.addProperty("adapterCount", SettingsStore.adapters().size());
         result.addProperty("senderCount", broadcastSenders.size());
         result.addProperty("selectedInterface", settings.networkInterface);
+        result.addProperty("roomProfileActive", hosting);
+        result.addProperty("peerProfileActive", peerEnabled && peerClientId.matches("[A-Za-z0-9_-]{16,80}"));
+        result.addProperty("presenceProfileActive", presenceClientId.matches("[A-Za-z0-9_-]{16,80}"));
         result.addProperty("lastSendAt", lastSendAt);
         result.addProperty("lastReceiveAt", lastReceiveAt);
         result.addProperty("listenerError", listenerError);
@@ -200,23 +203,32 @@ public final class LanDiscovery implements AutoCloseable {
     private void sendAnnouncement() {
         DatagramSocket active = socket;
         if (closed.get() || active == null || active.isClosed()) return;
-        try {
-            if (hosting) {
-                JsonObject room = new JsonObject(); room.addProperty("protocol", PROTOCOL); room.addProperty("port", SOCKET_PORT);
-                room.addProperty("filePort", FILE_PORT); room.addProperty("name", hostname); room.addProperty("hostname", hostname);
-                send(active, room);
-            }
-            if (peerEnabled && peerClientId.matches("[A-Za-z0-9_-]{16,80}")) {
-                JsonObject peer = new JsonObject(); peer.addProperty("protocol", PEER_PROTOCOL); peer.addProperty("peerPort", PEER_PORT);
-                peer.addProperty("filePort", FILE_PORT); peer.addProperty("clientId", peerClientId); peer.addProperty("name", peerName.isBlank() ? hostname : peerName); peer.addProperty("hostname", hostname);
-                send(active, peer);
-            }
-            if (presenceClientId.matches("[A-Za-z0-9_-]{16,80}")) {
-                JsonObject presence = new JsonObject(); presence.addProperty("protocol", PRESENCE_PROTOCOL); presence.addProperty("clientId", presenceClientId);
-                presence.addProperty("name", presenceName.isBlank() ? hostname : presenceName); presence.addProperty("mode", presenceMode);
-                send(active, presence);
-            }
-        } catch (Exception ex) { lastSendError = String.valueOf(ex.getMessage()); System.err.println("Wasel discovery send: " + ex.getMessage()); }
+        boolean attempted = false;
+        List<String> failures = new ArrayList<>();
+        if (hosting) {
+            JsonObject room = new JsonObject(); room.addProperty("protocol", PROTOCOL); room.addProperty("port", SOCKET_PORT);
+            room.addProperty("filePort", FILE_PORT); room.addProperty("name", hostname); room.addProperty("hostname", hostname);
+            attempted = true; announce(active, room, failures);
+        }
+        if (peerEnabled && peerClientId.matches("[A-Za-z0-9_-]{16,80}")) {
+            JsonObject peer = new JsonObject(); peer.addProperty("protocol", PEER_PROTOCOL); peer.addProperty("peerPort", PEER_PORT);
+            peer.addProperty("filePort", FILE_PORT); peer.addProperty("clientId", peerClientId); peer.addProperty("name", peerName.isBlank() ? hostname : peerName); peer.addProperty("hostname", hostname);
+            attempted = true; announce(active, peer, failures);
+        }
+        if (presenceClientId.matches("[A-Za-z0-9_-]{16,80}")) {
+            JsonObject presence = new JsonObject(); presence.addProperty("protocol", PRESENCE_PROTOCOL); presence.addProperty("clientId", presenceClientId);
+            presence.addProperty("name", presenceName.isBlank() ? hostname : presenceName); presence.addProperty("mode", presenceMode);
+            attempted = true; announce(active, presence, failures);
+        }
+        if (attempted && !failures.isEmpty()) {
+            lastSendError = String.join("; ", failures);
+            System.err.println("Wasel discovery send: " + lastSendError);
+        } else if (!attempted) lastSendError = "";
+    }
+
+    private void announce(DatagramSocket active, JsonObject message, List<String> failures) {
+        try { send(active, message); }
+        catch (Exception ex) { failures.add(String.valueOf(ex.getMessage())); }
     }
 
     private void send(DatagramSocket active, JsonObject message) throws Exception {

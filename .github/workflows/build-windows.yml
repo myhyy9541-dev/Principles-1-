@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - "java-app/**"
+      - "test/**"
+      - "package.json"
       - ".github/workflows/build-windows.yml"
     tags: ["v*"]
 permissions:
@@ -23,6 +25,13 @@ jobs:
           java-version: "21"
           cache: maven
           cache-dependency-path: java-app/pom.xml
+      - name: Test frontend routing and syntax
+        run: |
+          node --version
+          node --test
+          node --check java-app/src/main/resources/public/renderer.js
+          node --check java-app/src/main/resources/public/printer-ui.js
+          node --check java-app/src/main/resources/public/network-routing.js
       - name: Install WiX Toolset for jpackage
         shell: pwsh
         run: |
@@ -43,7 +52,7 @@ jobs:
         working-directory: java-app
         run: |
           New-Item -ItemType Directory -Force -Path target\installer-input | Out-Null
-          Copy-Item target\wasel-java-0.9.5.jar target\installer-input\
+          Copy-Item target\wasel-java-0.9.6.jar target\installer-input\
           Copy-Item target\app-libs\*.jar target\installer-input\
           $count = (Get-ChildItem target\installer-input -Filter *.jar).Count
           if ($count -lt 10) { throw "Dependency bundle is incomplete: only $count jars were staged." }
@@ -52,30 +61,77 @@ jobs:
         shell: pwsh
         working-directory: java-app
         run: |
-          jpackage --type app-image --name Wasel-LAN --input target\installer-input --dest target\dist --main-jar wasel-java-0.9.5.jar --main-class com.wasel.WaselApplication --app-version 0.9.5 --vendor "Wasel" --description "واصل — تواصل المنشأة عبر الشبكة المحلية" --icon src\main\resources\windows\wasel.ico
-          Compress-Archive -Path target\dist\Wasel-LAN\* -DestinationPath target\dist\Wasel-LAN-0.9.5-portable.zip -CompressionLevel Optimal
-          if (-not (Test-Path target\dist\Wasel-LAN-0.9.5-portable.zip)) { throw "Portable ZIP was not produced." }
-          $zip = Get-Item target\dist\Wasel-LAN-0.9.5-portable.zip
-          Write-Host "Portable ZIP: $($zip.Length) bytes; SHA256 $((Get-FileHash $zip.FullName -Algorithm SHA256).Hash)"
+          jpackage --type app-image --name Wasel-LAN --input target\installer-input --dest target\dist --main-jar wasel-java-0.9.6.jar --main-class com.wasel.WaselApplication --app-version 0.9.6 --vendor "Wasel" --description "واصل — تواصل المنشأة عبر الشبكة المحلية" --icon src\main\resources\windows\wasel.ico
+          Compress-Archive -Path target\dist\Wasel-LAN\* -DestinationPath target\dist\Wasel-LAN-0.9.6-portable.zip -CompressionLevel Optimal
+          if (-not (Test-Path target\dist\Wasel-LAN-0.9.6-portable.zip)) { throw "Portable ZIP was not produced." }
       - name: Create per-user Windows installer
         shell: pwsh
         working-directory: java-app
         run: |
-          jpackage --type exe --name Wasel-LAN --input target\installer-input --dest target\dist --main-jar wasel-java-0.9.5.jar --main-class com.wasel.WaselApplication --app-version 0.9.5 --vendor "Wasel" --description "واصل — تواصل المنشأة عبر الشبكة المحلية" --icon src\main\resources\windows\wasel.ico --win-per-user-install --win-dir-chooser --win-menu --win-shortcut
-          if (-not (Test-Path target\dist\Wasel-LAN-0.9.5.exe)) { throw "Windows installer EXE was not produced." }
+          jpackage --type exe --name Wasel-LAN --input target\installer-input --dest target\dist --main-jar wasel-java-0.9.6.jar --main-class com.wasel.WaselApplication --app-version 0.9.6 --vendor "Wasel" --description "واصل — تواصل المنشأة عبر الشبكة المحلية" --icon src\main\resources\windows\wasel.ico --win-per-user-install --win-dir-chooser --win-menu --win-shortcut
+          if (-not (Test-Path target\dist\Wasel-LAN-0.9.6.exe)) { throw "Windows installer EXE was not produced." }
+      - name: Assemble and validate the single distribution ZIP
+        shell: pwsh
+        run: |
+          $dist = "java-app/target/dist"
+          $bundleDir = Join-Path $dist "Wasel-Windows-0.9.6"
+          New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+          Copy-Item "$dist/Wasel-LAN-0.9.6.exe" $bundleDir
+          Copy-Item "$dist/Wasel-LAN-0.9.6-portable.zip" $bundleDir
+          @'
+          واصل Windows 10+ — الإصدار 0.9.6
+
+          للتثبيت المعتاد: شغّل Wasel-LAN-0.9.6.exe واتبع المعالج.
+          النسخة المحمولة: فك Wasel-LAN-0.9.6-portable.zip ثم شغّل Wasel-LAN.exe.
+          يتضمن الملفان Java Runtime وChromium المضمن؛ لا يلزم تثبيت Java منفصلاً.
+
+          للشبكة المحلية، اسمح لواصل على شبكة Private في Windows Firewall.
+          يحتاج الاكتشاف UDP 43820، وتحتاج الاتصالات TCP 43821 و43822 و43823.
+          قد تتطلب مكالمات WebRTC منافذ UDP إضافية بحسب إعداد الشبكة.
+          لا يمنح هذا المثبت استثناءات جدار ناري تلقائية.
+
+          هذا الإصدار غير موقع رقمياً. الاختبارات الآلية لا تحل محل تجربة Windows
+          بين أجهزة فعلية أو تجربة طابعة فعلية.
+          '@ | Set-Content -Path (Join-Path $bundleDir "اقرأني.txt") -Encoding utf8
+          $bundleZip = Join-Path $dist "Wasel-LAN-0.9.6-Windows10.zip"
+          Compress-Archive -Path "$bundleDir/*" -DestinationPath $bundleZip -CompressionLevel Optimal
+          if (-not (Test-Path $bundleZip)) { throw "Distribution ZIP was not produced." }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $bundleZip))
+          try {
+            $expected = @("Wasel-LAN-0.9.6.exe", "Wasel-LAN-0.9.6-portable.zip", "اقرأني.txt")
+            foreach ($name in $expected) {
+              if (-not ($archive.Entries | Where-Object { $_.FullName -eq $name })) { throw "Distribution ZIP lacks $name" }
+            }
+          } finally { $archive.Dispose() }
+          $checkDir = Join-Path $dist "bundle-check"
+          Expand-Archive -LiteralPath $bundleZip -DestinationPath $checkDir -Force
+          $installer = Join-Path $checkDir "Wasel-LAN-0.9.6.exe"
+          $portable = Join-Path $checkDir "Wasel-LAN-0.9.6-portable.zip"
+          if ((Get-Item $installer).Length -lt 1000000) { throw "Installer appears truncated or too small." }
+          $exeStream = [System.IO.File]::OpenRead($installer)
+          try { $magic = New-Object byte[] 2; [void]$exeStream.Read($magic, 0, 2); if ($magic[0] -ne 0x4D -or $magic[1] -ne 0x5A) { throw "Installer is not a Windows PE executable." } } finally { $exeStream.Dispose() }
+          $portableZip = [System.IO.Compression.ZipFile]::OpenRead($portable)
+          try {
+            if ($portableZip.Entries.Count -lt 10) { throw "Portable ZIP appears incomplete." }
+            if (-not ($portableZip.Entries | Where-Object { $_.FullName -eq "Wasel-LAN.exe" })) { throw "Portable ZIP lacks its Windows launcher." }
+            if (-not ($portableZip.Entries | Where-Object { $_.FullName -eq "runtime/bin/javaw.exe" })) { throw "Portable ZIP lacks its bundled Java runtime." }
+            if (-not ($portableZip.Entries | Where-Object { $_.FullName -eq "app/wasel-java-0.9.6.jar" })) { throw "Portable ZIP lacks the Wasel application JAR." }
+          } finally { $portableZip.Dispose() }
+          $portableCheck = Join-Path $dist "portable-check"
+          Expand-Archive -LiteralPath $portable -DestinationPath $portableCheck -Force
+          foreach ($relative in @("Wasel-LAN.exe", "runtime/bin/javaw.exe", "app/wasel-java-0.9.6.jar")) {
+            if (-not (Test-Path (Join-Path $portableCheck $relative))) { throw "Extracted portable ZIP lacks $relative" }
+          }
+          $zipFile = Get-Item $bundleZip
+          Write-Host "Validated distribution ZIP: $($zipFile.Length) bytes; SHA256 $((Get-FileHash $zipFile.FullName -Algorithm SHA256).Hash)"
       - uses: actions/upload-artifact@v7
         with:
-          name: wasel-windows-installer-0.9.5
-          path: java-app/target/dist/Wasel-LAN-0.9.5.exe
+          name: wasel-windows-0.9.6
+          path: java-app/target/dist/Wasel-LAN-0.9.6-Windows10.zip
           if-no-files-found: error
           retention-days: 30
-      - uses: actions/upload-artifact@v7
-        with:
-          name: wasel-windows-portable-0.9.5
-          path: java-app/target/dist/Wasel-LAN-0.9.5-portable.zip
-          if-no-files-found: error
-          retention-days: 30
-      - name: Publish portable ZIP to GitHub Release
+      - name: Publish only the distribution ZIP to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         env:
@@ -83,12 +139,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $zip = "java-app/target/dist/Wasel-LAN-0.9.5-portable.zip"
-          $installer = "java-app/target/dist/Wasel-LAN-0.9.5.exe"
+          if ($tag -ne "v0.9.6") { throw "Release tag $tag does not match package version 0.9.6." }
+          $zip = "java-app/target/dist/Wasel-LAN-0.9.6-Windows10.zip"
           gh release view $tag --json tagName *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $zip $installer --clobber
+            gh release upload $tag $zip --clobber
           } else {
-            gh release create $tag $zip $installer --title "واصل Windows $tag" --notes "إصلاحات لاكتشاف الأجهزة عبر UDP، وتشخيص مستمع الشبكة وبطاقات البث وإعادة المحاولة عند تغيرها، مع حالات أوضح للطابعات وإعادة فحص الطابعات المحلية. يتضمن مثبت EXE per-user ونسخة محمولة ZIP وJava Runtime وJCEF. يلزم السماح لحركة LAN عبر جدار الحماية ومشاركة الطابعة من إعدادات واصل. لم يُختبر هذا الإصدار ميدانياً على Windows أو بين جهازين فعليين أو مع طابعة فعلية."
+            gh release create $tag $zip --title "واصل Windows $tag" --notes "إصدار Java 0.9.6. تتضمن حزمة ZIP المثبت per-user والنسخة المحمولة وتعليمات الشبكة. تحوي إصلاحات لحضور اتصالات P2P الواردة، وإقرار استلام الرسائل، وتحديث حالة الاكتشاف. يتطلب LAN سماح جدار الحماية؛ لا يضيف المثبت قواعد تلقائياً. الاختبارات الآلية لا تشمل تجربة ميدانية على أجهزة Windows أو بين جهازين أو مع طابعة حقيقية."
           }
-          if ($LASTEXITCODE -ne 0) { throw "Failed to publish portable ZIP to GitHub Release." }
+          if ($LASTEXITCODE -ne 0) { throw "Failed to publish the distribution ZIP to GitHub Release." }
