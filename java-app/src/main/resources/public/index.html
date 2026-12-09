@@ -2,7 +2,7 @@
 <html lang="ar" dir="rtl"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>واصل</title><link rel="stylesheet" href="style.css"></head>
 <body><section id="monitorView" class="monitor-view hidden" aria-label="لوحة متابعة واصل">
   <header class="monitor-head"><div class="brand-mark">و</div><div><b>واصل</b><small>متابعة الشبكة المحلية</small></div><button id="monitorSettingsBtn" class="monitor-icon" title="الإعدادات">⚙</button></header>
-  <div id="monitorStatus" class="monitor-status"><span id="monitorStatusDot" class="green-dot"></span><div><b id="monitorStatusTitle">جارٍ الاتصال</b><small id="monitorStatusText">اكتشاف الأجهزة على الشبكة…</small></div></div>
+  <div id="monitorStatus" class="monitor-status"><span id="monitorStatusDot" class="green-dot"></span><div><b id="monitorStatusTitle">جارٍ الاتصال</b><small id="monitorStatusText">اكتشاف الأجهزة على الشبكة…</small><small id="monitorDiscoveryDetails">جارٍ فحص استماع UDP وبطاقات البث…</small></div></div>
   <div class="monitor-section-title"><b>الأشخاص المتصلون</b><span id="monitorOnlineCount">0</span></div>
   <p class="monitor-call-hint">حدّد الأشخاص للمكالمة الجماعية، أو استخدم الأيقونة بجانب كل اسم لمكالمة فردية.</p>
   <div id="monitorMembers" class="monitor-members"></div>
@@ -37,7 +37,7 @@
 <dialog id="settingsDialog" class="settings-dialog" aria-labelledby="settingsTitle"><form method="dialog" id="settingsForm"><div class="settings-header"><div><h2 id="settingsTitle">إعدادات واصل</h2><p>تُحفظ على هذا الجهاز ولا تحتاج إلى الإنترنت.</p></div><button type="button" id="closeSettingsBtn" class="dialog-close" aria-label="إغلاق">×</button></div>
   <div class="settings-grid"><label>الاسم الظاهر للفريق<input id="displayNameInput" maxlength="40" autocomplete="nickname" placeholder="اكتب اسمك"></label>
     <label>بطاقة الشبكة<select id="networkInterfaceSelect"><option value="auto">تلقائي — جميع البطاقات</option></select></label>
-    <div class="network-summary"><b>عنوان هذا الجهاز</b><span id="networkInfoText">جارٍ قراءة بطاقات الشبكة…</span><button type="button" id="copyLocalIpBtn" class="call-control">نسخ عنوان IP</button></div>
+    <div class="network-summary"><b>عنوان هذا الجهاز</b><span id="networkInfoText">جارٍ قراءة بطاقات الشبكة…</span><small id="networkDiscoveryText">جارٍ فحص استماع UDP وبطاقات البث…</small><button type="button" id="copyLocalIpBtn" class="call-control">نسخ عنوان IP</button></div>
     <label>تردد إعلان وجود الغرفة<select id="discoveryIntervalSelect"><option value="500">كل 0.5 ثانية</option><option value="1000">كل ثانية</option><option value="1800">كل 1.8 ثانية (افتراضي)</option><option value="3000">كل 3 ثوانٍ</option><option value="5000">كل 5 ثوانٍ</option><option value="10000">كل 10 ثوانٍ</option><option value="15000">كل 15 ثانية</option></select><small>التردد الأقل يكتشف المضيف أسرع، لكنه يزيد حركة الشبكة قليلاً.</small></label>
     <label>مجلد الحفظ الافتراضي<div class="save-folder-row"><input id="defaultSaveDirectory" autocomplete="off" placeholder="اختر مجلد الحفظ"><button type="button" id="chooseSaveDirectoryBtn" class="call-control">استعراض</button></div><small>تُنزل الملفات الواردة مباشرةً إلى هذا المجلد؛ اتركه فارغاً لاختيار موضع كل تنزيل.</small></label>
     <label>المظهر<select id="themeSelect"><option value="light">فاتح</option><option value="dark">داكن</option><option value="system">حسب Windows</option></select></label>
@@ -45,7 +45,7 @@
     <label class="check-option"><input id="autoConnectCheck" type="checkbox"> الاتصال تلقائياً بالمضيف المكتشف</label>
     <label class="check-option"><input id="openAtLoginCheck" type="checkbox"> تشغيل واصل عند تسجيل الدخول إلى Windows</label>
     <label class="check-option"><input id="sharePrintersCheck" type="checkbox"> مشاركة الطابعات عبر واصل (متوقفة افتراضياً)</label>
-    <div class="printer-settings"><b>الطابعات التي تسمح بمشاركتها</b><div id="printerList" class="printer-list">جارٍ اكتشاف الطابعات المثبتة في Windows…</div><small>تظهر فقط الطابعات المثبتة محلياً. تتطلب كل طابعة موافقة أولى لكل مستخدم، ويمكن إلغاء الإذن في أي وقت.</small></div>
+    <div class="printer-settings"><div class="printer-settings-heading"><b>الطابعات التي تسمح بمشاركتها</b><button type="button" id="refreshLocalPrinters" class="call-control">إعادة الفحص</button></div><div id="printerList" class="printer-list">جارٍ اكتشاف الطابعات المثبتة في Windows…</div><small>تظهر فقط الطابعات المثبتة محلياً. أعد الفحص بعد إضافة طابعة أو توصيلها. تتطلب كل طابعة موافقة أولى لكل مستخدم، ويمكن إلغاء الإذن في أي وقت.</small></div>
     <div class="printer-settings"><b>أذونات الطباعة المحفوظة على هذا الجهاز</b><div id="printerPermissionsList" class="printer-list">لا توجد أذونات محفوظة.</div></div>
   </div>
   <div class="manual-connect"><b>اتصال يدوي عند الحاجة</b><div><input id="manualHostInput" inputmode="decimal" placeholder="عنوان IP للمضيف"><button type="button" id="connectHostBtn" class="call-control">اتصال</button></div><p id="detectedRoomText">سيظهر المضيف المكتشف هنا عند تعطيل الاتصال التلقائي.</p><button type="button" id="connectDetectedBtn" class="call-control" disabled>اتصال بالمضيف المكتشف</button></div>

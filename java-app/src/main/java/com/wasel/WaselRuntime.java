@@ -232,7 +232,6 @@ public final class WaselRuntime implements AutoCloseable {
     private void onPresenceFound(JsonObject presence) { event("presence-found", presence); }
     private void event(String type, Object data) {
         JsonObject item = new JsonObject(); item.addProperty("type", type); item.add("data", GSON.toJsonTree(data));
-        if (eventQueues.isEmpty()) eventQueues.computeIfAbsent("monitor", ignored -> new ConcurrentLinkedQueue<>());
         for (ConcurrentLinkedQueue<JsonObject> queue : eventQueues.values()) { while (queue.size() >= 256) queue.poll(); queue.offer(item.deepCopy()); }
     }
     private void queueNotice(String text) { event("notice", text); }
@@ -243,7 +242,7 @@ public final class WaselRuntime implements AutoCloseable {
         JsonArray addresses = new JsonArray();
         SettingsStore.Adapter selected = SettingsStore.adapters().stream().filter(a -> a.id.equals(settings.networkInterface)).findFirst().orElse(null);
         if (selected != null) addresses.add(selected.address); else SettingsStore.adapters().forEach(a -> { if (!addresses.contains(GSON.toJsonTree(a.address))) addresses.add(a.address); });
-        out.add("addresses", addresses); out.addProperty("port", LanDiscovery.SOCKET_PORT); out.addProperty("filePort", LanDiscovery.FILE_PORT); out.addProperty("peerPort", LanDiscovery.PEER_PORT); json(exchange,200,out);
+        out.add("addresses", addresses); out.addProperty("port", LanDiscovery.SOCKET_PORT); out.addProperty("filePort", LanDiscovery.FILE_PORT); out.addProperty("peerPort", LanDiscovery.PEER_PORT); out.add("discovery", discovery.status()); json(exchange,200,out);
     }
 
     private void handleSettings(HttpExchange exchange) throws IOException {
@@ -262,7 +261,7 @@ public final class WaselRuntime implements AutoCloseable {
 
     private JsonObject settingsView() {
         JsonObject out=new JsonObject(); out.add("settings",SettingsStore.toJson(settings)); out.add("adapters",GSON.toJsonTree(SettingsStore.adapters()));
-        out.addProperty("hostname",safeHost()); out.addProperty("appVersion","0.9.4"); out.addProperty("platform",System.getProperty("os.name")); return out;
+        out.addProperty("hostname",safeHost()); out.addProperty("appVersion","0.9.5"); out.addProperty("platform",System.getProperty("os.name")); return out;
     }
 
     private synchronized void handleStartPeer(HttpExchange exchange) throws IOException {

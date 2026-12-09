@@ -45,6 +45,10 @@ public final class LanDiscovery implements AutoCloseable {
     private volatile ScheduledFuture<?> announcementTask;
     private volatile String broadcastAddress = "255.255.255.255";
     private volatile String bindAddress = "0.0.0.0";
+    private volatile String adapterSignature = "";
+    private volatile long lastSocketStartAt, lastSendAt, lastReceiveAt;
+    private volatile String listenerError = "", lastSendError = "";
+    private volatile List<String> failedAdapterBindings = List.of();
 
     private record BroadcastSender(DatagramSocket socket, String broadcastAddress) { }
 
@@ -54,6 +58,7 @@ public final class LanDiscovery implements AutoCloseable {
     public LanDiscovery(String hostname, SettingsStore.Settings initial, Consumer<JsonObject> roomFound, Consumer<JsonObject> peerFound, Consumer<JsonObject> presenceFound) {
         this.hostname = hostname; this.settings = initial; this.roomFound = roomFound; this.peerFound = peerFound; this.presenceFound = presenceFound;
         startSocket(); restartAnnouncements();
+        scheduler.scheduleWithFixedDelay(this::refreshNetworkInterfaces, 10, 10, TimeUnit.SECONDS);
     }
 
     public synchronized void updateSettings(SettingsStore.Settings next) {
@@ -79,11 +84,14 @@ public final class LanDiscovery implements AutoCloseable {
         for (BroadcastSender sender : broadcastSenders) sender.socket().close();
         broadcastSenders = List.of();
         List<SettingsStore.Adapter> adapters = SettingsStore.adapters();
+        adapterSignature = networkSignature(settings, adapters);
+        lastSocketStartAt = System.currentTimeMillis();
         SettingsStore.Adapter selected = adapters.stream().filter(a -> a.id.equals(settings.networkInterface)).findFirst().orElse(null);
         bindAddress = selected == null ? "0.0.0.0" : selected.address;
         List<SettingsStore.Adapter> targets = discoveryTargets(settings, adapters);
         broadcastAddress = targets.isEmpty() ? "255.255.255.255" : targets.get(0).broadcast;
         List<BroadcastSender> senders = new ArrayList<>();
+        List<String> failures = new ArrayList<>();
         for (SettingsStore.Adapter adapter : targets) {
             DatagramSocket sender = null;
             try {
@@ -92,17 +100,21 @@ public final class LanDiscovery implements AutoCloseable {
                 senders.add(new BroadcastSender(sender, adapter.broadcast));
             } catch (Exception ex) {
                 if (sender != null) sender.close();
+                failures.add(adapter.name + " · " + adapter.address + ": " + ex.getMessage());
                 System.err.println("Wasel discovery sender could not bind " + adapter.address + ": " + ex.getMessage());
             }
         }
         broadcastSenders = List.copyOf(senders);
+        failedAdapterBindings = List.copyOf(failures);
         try {
             DatagramSocket next = new DatagramSocket(null); next.setReuseAddress(true); next.setBroadcast(true);
             next.bind(new InetSocketAddress(InetAddress.getByName(bindAddress), DISCOVERY_PORT));
             socket = next;
+            listenerError = "";
             listenerThread = new Thread(() -> listen(next), "wasel-discovery-listener"); listenerThread.setDaemon(true); listenerThread.start();
         } catch (Exception ex) {
             socket = null;
+            listenerError = ex.getClass().getSimpleName() + ": " + String.valueOf(ex.getMessage());
             for (BroadcastSender sender : broadcastSenders) sender.socket().close();
             broadcastSenders = List.of();
             System.err.println("Wasel UDP discovery could not bind " + bindAddress + ": " + ex.getMessage());
@@ -112,6 +124,36 @@ public final class LanDiscovery implements AutoCloseable {
     static List<SettingsStore.Adapter> discoveryTargets(SettingsStore.Settings settings, List<SettingsStore.Adapter> adapters) {
         SettingsStore.Adapter selected = adapters.stream().filter(adapter -> adapter.id.equals(settings.networkInterface)).findFirst().orElse(null);
         return selected == null ? List.copyOf(adapters) : List.of(selected);
+    }
+
+    private static String networkSignature(SettingsStore.Settings settings, List<SettingsStore.Adapter> adapters) {
+        StringBuilder value = new StringBuilder(settings.networkInterface).append('|');
+        for (SettingsStore.Adapter adapter : adapters) value.append(adapter.id).append('@').append(adapter.address).append('/').append(adapter.broadcast).append(';');
+        return value.toString();
+    }
+
+    private void refreshNetworkInterfaces() {
+        if (closed.get()) return;
+        List<SettingsStore.Adapter> adapters = SettingsStore.adapters();
+        String signature = networkSignature(settings, adapters);
+        long now = System.currentTimeMillis();
+        boolean retryFailedSender = !failedAdapterBindings.isEmpty() && now - lastSocketStartAt >= 30_000;
+        if (!signature.equals(adapterSignature) || socket == null || socket.isClosed() || retryFailedSender) startSocket();
+    }
+
+    public com.google.gson.JsonObject status() {
+        com.google.gson.JsonObject result = new com.google.gson.JsonObject();
+        result.addProperty("listenerReady", socket != null && !socket.isClosed());
+        result.addProperty("adapterCount", SettingsStore.adapters().size());
+        result.addProperty("senderCount", broadcastSenders.size());
+        result.addProperty("selectedInterface", settings.networkInterface);
+        result.addProperty("lastSendAt", lastSendAt);
+        result.addProperty("lastReceiveAt", lastReceiveAt);
+        result.addProperty("listenerError", listenerError);
+        result.addProperty("sendError", lastSendError);
+        com.google.gson.JsonArray failures = new com.google.gson.JsonArray();
+        failedAdapterBindings.forEach(failures::add); result.add("failedAdapters", failures);
+        return result;
     }
 
     private synchronized void restartAnnouncements() {
@@ -132,18 +174,21 @@ public final class LanDiscovery implements AutoCloseable {
                 String address = packet.getAddress().getHostAddress();
                 if (PROTOCOL.equals(protocol) && message.has("port") && message.get("port").getAsInt() == SOCKET_PORT) {
                     if (hosting && SettingsStore.adapters().stream().anyMatch(a -> a.address.equals(address))) continue;
+                    lastReceiveAt = System.currentTimeMillis();
                     JsonObject room = new JsonObject(); room.addProperty("address", address); room.addProperty("port", SOCKET_PORT); room.addProperty("filePort", FILE_PORT);
                     room.addProperty("name", text(message, "name", "مضيف محلي")); room.addProperty("hostname", text(message, "hostname", ""));
                     roomFound.accept(room);
                 } else if (PEER_PROTOCOL.equals(protocol) && message.has("peerPort") && message.get("peerPort").getAsInt() == PEER_PORT) {
                     String remoteId = text(message, "clientId", "");
                     if (remoteId.isBlank() || remoteId.equals(peerClientId) || SettingsStore.adapters().stream().anyMatch(a -> a.address.equals(address))) continue;
+                    lastReceiveAt = System.currentTimeMillis();
                     JsonObject peer = new JsonObject(); peer.addProperty("address", address); peer.addProperty("port", PEER_PORT); peer.addProperty("filePort", FILE_PORT);
                     peer.addProperty("clientId", remoteId); peer.addProperty("name", text(message, "name", "مستخدم")); peer.addProperty("hostname", text(message, "hostname", ""));
                     peerFound.accept(peer);
                 } else if (PRESENCE_PROTOCOL.equals(protocol)) {
                     String remoteId = text(message, "clientId", ""), mode = text(message, "mode", "");
                     if (!remoteId.matches("[A-Za-z0-9_-]{16,80}") || remoteId.equals(presenceClientId) || !("direct".equals(mode) || "host".equals(mode))) continue;
+                    lastReceiveAt = System.currentTimeMillis();
                     JsonObject presence = new JsonObject(); presence.addProperty("clientId", remoteId); presence.addProperty("name", text(message, "name", "مستخدم"));
                     presence.addProperty("mode", mode); presence.addProperty("address", address); presence.addProperty("seenAt", System.currentTimeMillis());
                     presenceFound.accept(presence);
@@ -171,7 +216,7 @@ public final class LanDiscovery implements AutoCloseable {
                 presence.addProperty("name", presenceName.isBlank() ? hostname : presenceName); presence.addProperty("mode", presenceMode);
                 send(active, presence);
             }
-        } catch (Exception ex) { System.err.println("Wasel discovery send: " + ex.getMessage()); }
+        } catch (Exception ex) { lastSendError = String.valueOf(ex.getMessage()); System.err.println("Wasel discovery send: " + ex.getMessage()); }
     }
 
     private void send(DatagramSocket active, JsonObject message) throws Exception {
@@ -187,6 +232,7 @@ public final class LanDiscovery implements AutoCloseable {
         }
         if (!sent && active != null && !active.isClosed())
             active.send(new DatagramPacket(data, data.length, InetAddress.getByName(broadcastAddress), DISCOVERY_PORT));
+        lastSendAt = System.currentTimeMillis(); lastSendError = "";
     }
 
     public static String text(JsonObject object, String key, String fallback) {

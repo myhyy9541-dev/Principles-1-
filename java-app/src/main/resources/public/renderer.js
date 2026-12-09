@@ -28,10 +28,10 @@ if (protocolPolicy !== 'manual' || !['direct','host'].includes(manualProtocolMod
 }
 const discoveredPresence = new Map();
 let autoProtocolCandidate = '', autoProtocolCandidateAt = 0;
-const peerSockets = new Map(), discoveredPeers = new Map(), signalSockets = new Map();
+const peerSockets = new Map(), discoveredPeers = new Map(), signalSockets = new Map(), peerConnectErrors = new Map();
 if (!['direct', 'host'].includes(connectionMode)) connectionMode = 'direct';
 let appSettings = { networkInterface: 'auto', discoveryIntervalMs: 1800, autoConnect: true, openAtLogin: false, theme: 'light', defaultSaveDirectory: '', soundNotifications: true, sharePrinters: false, sharedPrinterIds: [] };
-let discoveredRoom = null, networkSettingsView = null;
+let discoveredRoom = null, discoveredRoomLastSeen = 0, networkSettingsView = null;
 let printerView = null;
 let contacts = [], groups = [], currentChat = ['workspace','private'].includes(windowInfo.role) && windowInfo.targetId && windowInfo.targetId !== 'general' ? `user:${windowInfo.targetId}` : 'general', allMessages = (() => { try { const saved = JSON.parse(localStorage.getItem('wasel-p2p-history') || '[]'); return Array.isArray(saved) ? saved.slice(-500) : []; } catch (_) { return []; } })(), searchTerm = '';
 const MESSAGE_LOOKUP_CACHE_LIMIT = 1500;
@@ -497,22 +497,37 @@ function renderPeerMembers() {
   document.querySelectorAll('#members [data-chat]').forEach(button => button.onclick = () => selectChat(button.dataset.chat));
   renderMonitorMembers();
 }
-let sharedPrinterDirectory = new Map(), printerDirectoryLastRefresh = 0;
+let sharedPrinterDirectory = new Map(), sharedPrinterStates = new Map(), printerDirectoryLastRefresh = 0;
 function monitorOnlineUsers() {
-  if (connectionMode === 'direct') return [...discoveredPeers.values()].filter(peer => peer.clientId !== clientId && peerSockets.get(peer.clientId)?.socket.connected)
-    .map(peer => ({ clientId: peer.clientId, name: peer.name || 'مستخدم', id: peer.remoteSessionId || peer.clientId }));
-  return currentMembers.filter(user => user.clientId !== clientId).map(user => ({ clientId: user.clientId, name: user.name || 'مستخدم', id: user.id }));
+  const users = new Map();
+  if (connectionMode === 'direct') {
+    for (const peer of discoveredPeers.values()) if (peer.clientId !== clientId) {
+      const connection = peerSockets.get(peer.clientId);
+      users.set(peer.clientId, { clientId: peer.clientId, name: peer.name || 'مستخدم', id: peer.remoteSessionId || peer.clientId, connected: Boolean(connection?.socket.connected), protocol: 'direct', presenceOnly: false, lastSeen: peer.lastSeen });
+    }
+  } else {
+    for (const user of currentMembers) if (user.clientId !== clientId) users.set(user.clientId, { clientId: user.clientId, name: user.name || 'مستخدم', id: user.id, connected: true, protocol: 'host', presenceOnly: false });
+  }
+  const ttl = Math.max(15000, (appSettings.discoveryIntervalMs || 1800) * 6), now = Date.now();
+  for (const [id, presence] of discoveredPresence) {
+    if (now - (presence.seenAt || 0) > ttl) { discoveredPresence.delete(id); continue; }
+    if (id !== clientId && !users.has(id)) users.set(id, { clientId: id, name: presence.name || 'مستخدم', id, connected: false, protocol: presence.mode, presenceOnly: true, lastSeen: presence.seenAt });
+  }
+  return [...users.values()];
 }
 function renderMonitorMembers() {
   if (windowInfo.role !== 'monitor' || !$('monitorMembers')) return;
   const users = monitorOnlineUsers(), selected = new Set([...$('monitorMembers').querySelectorAll('input:checked')].map(input => input.value));
-  $('monitorOnlineCount').textContent = String(users.length);
+  const connectedCount = users.filter(user => user.connected).length;
+  $('monitorOnlineCount').textContent = connectedCount === users.length ? String(connectedCount) : `${connectedCount}/${users.length}`;
+  $('monitorOnlineCount').title = 'متصل / مكتشف';
   if (!users.length) { $('monitorMembers').innerHTML = '<div class="monitor-empty">لا يوجد أشخاص متصلون الآن. ستظهر الأجهزة المكتشفة تلقائياً.</div>'; return; }
   $('monitorMembers').innerHTML = users.map(user => {
     const printers = sharedPrinterDirectory.get(user.clientId) || [];
-    return `<article class="monitor-user" data-user="${escapeHtml(user.clientId)}"><input class="monitor-user-check" type="checkbox" value="${escapeHtml(user.clientId)}" aria-label="تحديد ${escapeHtml(user.name)}" ${selected.has(user.clientId) ? 'checked' : ''}><div class="monitor-user-info" data-open-user="${escapeHtml(user.clientId)}" title="انقر مرتين لفتح المحادثة"><div class="monitor-user-name">${escapeHtml(user.name)}</div><div class="monitor-user-state online">متصل${printers.length ? ` · ${printers.length} طابعة مشتركة` : ''}</div></div><button class="monitor-action" data-user-action="chat" title="فتح المحادثة مع ${escapeHtml(user.name)}">✉</button><button class="monitor-action" data-user-action="audio" title="دعوة صوتية">☎</button><button class="monitor-action" data-user-action="video" title="دعوة فيديو">▣</button></article>`;
+    const state = user.connected ? `متصل${printers.length ? ` · ${printers.length} طابعة مشتركة` : ''}` : user.presenceOnly ? 'مكتشف عبر UDP · لم يكتمل اتصال الغرفة' : peerConnectErrors.has(user.clientId) ? 'مكتشف · تعذر اتصال P2P؛ تحقق من جدار الحماية' : 'مكتشف عبر UDP · جارٍ اتصال P2P';
+    return `<article class="monitor-user" data-user="${escapeHtml(user.clientId)}"><input class="monitor-user-check" type="checkbox" value="${escapeHtml(user.clientId)}" aria-label="تحديد ${escapeHtml(user.name)}" ${selected.has(user.clientId) ? 'checked' : ''} ${user.connected ? '' : 'disabled'}><div class="monitor-user-info" data-open-user="${escapeHtml(user.clientId)}" title="${user.connected ? 'انقر مرتين لفتح المحادثة' : 'الجهاز مكتشف لكن الاتصال لم يكتمل'}"><div class="monitor-user-name">${escapeHtml(user.name)}</div><div class="monitor-user-state ${user.connected ? 'online' : 'discovered'}">${escapeHtml(state)}</div></div><button class="monitor-action" data-user-action="chat" title="فتح المحادثة مع ${escapeHtml(user.name)}" ${user.connected ? '' : 'disabled'}>✉</button><button class="monitor-action" data-user-action="audio" title="دعوة صوتية" ${user.connected ? '' : 'disabled'}>☎</button><button class="monitor-action" data-user-action="video" title="دعوة فيديو" ${user.connected ? '' : 'disabled'}>▣</button></article>`;
   }).join('');
-  $('monitorMembers').querySelectorAll('[data-open-user]').forEach(element => element.addEventListener('dblclick', () => { const user = users.find(item => item.clientId === element.dataset.openUser); if (user) openPrivateWindow(user.clientId, user.name); }));
+  $('monitorMembers').querySelectorAll('[data-open-user]').forEach(element => element.addEventListener('dblclick', () => { const user = users.find(item => item.clientId === element.dataset.openUser); if (!user) return; if (!user.connected) return toast('الجهاز ظاهر على الشبكة لكن اتصال P2P لم يكتمل؛ تحقق من السماح لواصل عبر جدار حماية Windows على TCP 43823.'); openPrivateWindow(user.clientId, user.name); }));
   $('monitorMembers').querySelectorAll('[data-user-action]').forEach(button => button.addEventListener('click', () => {
     const card = button.closest('[data-user]'), target = users.find(user => user.clientId === card?.dataset.user); if (!target) return;
     if (button.dataset.userAction === 'chat') openWorkspace(target.clientId, target.name);
@@ -550,23 +565,28 @@ function renderMonitorPrinters() {
   if (windowInfo.role !== 'monitor' || !$('monitorPrinters')) return;
   const rows = [...sharedPrinterDirectory.entries()].flatMap(([client, printers]) => {
     const owner = monitorOnlineUsers().find(user => user.clientId === client);
-    return owner ? printers.map(printer => `<button type="button" class="monitor-printer" data-owner="${escapeHtml(client)}" data-printer-id="${escapeHtml(printer.id)}" data-printer-name="${escapeHtml(printer.name||'طابعة')}" data-owner-name="${escapeHtml(owner.name)}" title="اسحب ملفاً للطباعة أو اضغط لاختياره"><span>🖨 ${escapeHtml(printer.name || 'طابعة')}</span><small>${escapeHtml(owner.name)} · أسقط ملفاً للطباعة</small></button>`) : [];
+    return owner?.connected ? printers.map(printer => `<button type="button" class="monitor-printer" data-owner="${escapeHtml(client)}" data-printer-id="${escapeHtml(printer.id)}" data-printer-name="${escapeHtml(printer.name||'طابعة')}" data-owner-name="${escapeHtml(owner.name)}" title="اسحب ملفاً للطباعة أو اضغط لاختياره"><span>🖨 ${escapeHtml(printer.name || 'طابعة')}</span><small>${escapeHtml(owner.name)} · أسقط ملفاً للطباعة</small></button>`) : [];
   });
-  $('monitorPrinters').innerHTML = rows.length ? rows.join('') : '<span class="monitor-empty">لا توجد طابعات مشاركة حالياً، أو لم يفعّل أصحابها المشاركة.</span>';
+  const users = monitorOnlineUsers(), discoveredButDisconnected = users.filter(user => !user.connected).length, connected = users.filter(user => user.connected).length;
+  const timedOut = users.filter(user => user.connected && sharedPrinterStates.get(user.clientId) === 'timeout').length;
+  const loading = users.some(user => user.connected && sharedPrinterStates.get(user.clientId) === 'loading');
+  const empty = discoveredButDisconnected ? `اكتُشف ${discoveredButDisconnected} جهاز عبر UDP، لكن لم يكتمل اتصال TCP لجلب الطابعات. اسمح لواصل عبر جدار حماية Windows على TCP 43823.` : timedOut ? 'انتهت مهلة طلب قائمة الطابعات من جهاز متصل. تحقق من جدار الحماية وإصدار واصل في الجهاز الآخر، ثم اضغط تحديث.' : loading ? 'جارٍ الاستعلام من الأجهزة المتصلة…' : connected ? 'لم يعلن أي جهاز متصل طابعة مشتركة. تحقق من تفعيل المشاركة واختيار الطابعة في إعدادات الجهاز الآخر؛ وقد تكون الطابعة غير مثبتة محلياً.' : 'لا توجد أجهزة متصلة أو مكتشفة حالياً؛ افحص حالة اكتشاف LAN أعلاه.';
+  $('monitorPrinters').innerHTML = rows.length ? rows.join('') : `<span class="monitor-empty">${escapeHtml(empty)}</span>`;
 }
 function refreshSharedPrinterDirectory(force = false) {
   if (windowInfo.role !== 'monitor' || typeof pendingPrintListRequests === 'undefined') return;
   if (!force && Date.now() - printerDirectoryLastRefresh < 15000) return;
   printerDirectoryLastRefresh = Date.now();
   const users = monitorOnlineUsers();
-  const onlineIds = new Set(users.map(user => user.clientId));
-  for (const id of sharedPrinterDirectory.keys()) if (!onlineIds.has(id)) sharedPrinterDirectory.delete(id);
+  const onlineIds = new Set(users.filter(user => user.connected).map(user => user.clientId));
+  for (const id of sharedPrinterDirectory.keys()) if (!onlineIds.has(id)) { sharedPrinterDirectory.delete(id); sharedPrinterStates.delete(id); }
   for (const user of users) {
     const transport = connectionMode === 'direct' ? peerSockets.get(user.clientId)?.socket : socket;
     if (!transport?.connected) continue;
+    sharedPrinterStates.set(user.clientId, 'loading');
     const requestId = `directory-${windowInfo.id}-${user.clientId}-${Date.now()}`;
-    const timer = setTimeout(() => { pendingPrintListRequests.delete(requestId); sharedPrinterDirectory.set(user.clientId, []); renderMonitorPrinters(); }, 10000);
-    pendingPrintListRequests.set(requestId, printers => { clearTimeout(timer); pendingPrintListRequests.delete(requestId); sharedPrinterDirectory.set(user.clientId, printers || []); renderMonitorMembers(); renderMonitorPrinters(); });
+    const timer = setTimeout(() => { pendingPrintListRequests.delete(requestId); sharedPrinterDirectory.set(user.clientId, []); sharedPrinterStates.set(user.clientId, 'timeout'); renderMonitorPrinters(); }, 10000);
+    pendingPrintListRequests.set(requestId, printers => { clearTimeout(timer); pendingPrintListRequests.delete(requestId); sharedPrinterDirectory.set(user.clientId, printers || []); sharedPrinterStates.set(user.clientId, 'ready'); renderMonitorMembers(); renderMonitorPrinters(); });
     transport.emit('print-list-request', { targetClientId: user.clientId, requestId });
   }
   renderMonitorPrinters();
@@ -700,19 +720,20 @@ function connect(address, port, filePort = 43822, announce = true) {
 }
 function bindPeerSocket(peerSocket, peer = null, local = false) {
   peerSocket.on('connect', () => {
+    if (peer?.clientId) peerConnectErrors.delete(peer.clientId);
     peerSocket.emit('join', { name: myName, clientId, windowId: windowInfo.id, windowRole: windowInfo.role });
     requestSourceChatHistory(peerSocket, currentChat);
     if (local) handleEvent('connect', { id: peerSocket.id }, peerSocket);
-    else refreshPeerContacts();
+    else { refreshPeerContacts(); renderMonitorPrinters(); }
   });
   peerSocket.on('disconnect', () => {
     forgetHistorySource(peerSocket);
     if (local) handleEvent('disconnect', {}, peerSocket);
-    else refreshPeerContacts();
+    else { refreshPeerContacts(); renderMonitorPrinters(); }
   });
   peerSocket.on('connect_error', error => {
     if (local) handleEvent('connect_error', error, peerSocket);
-    else refreshPeerContacts();
+    else { if (peer?.clientId) peerConnectErrors.set(peer.clientId, error?.message || 'تعذر الاتصال'); refreshPeerContacts(); renderMonitorPrinters(); }
   });
   for (const event of ['identity', 'history', 'history-chat-page', 'history-older', 'members', 'contacts', 'groups', 'system-message', 'chat-message', 'file-message', 'message-receipt', 'signal', 'notice', 'print-list-request', 'print-printers', 'print-offer', 'print-result']) {
     peerSocket.on(event, data => {
@@ -813,7 +834,7 @@ async function chooseProtocol(choice,broadcast=true) {
 }
 window.wasel.onPresenceFound(presence=>{
   if(!presence?.clientId||presence.clientId===clientId||!['direct','host'].includes(presence.mode))return;
-  discoveredPresence.set(presence.clientId,{...presence,seenAt:Date.now()});evaluateAutoProtocol();
+  discoveredPresence.set(presence.clientId,{...presence,seenAt:Date.now()});evaluateAutoProtocol();renderMonitorMembers();renderMonitorPrinters();
 });
 async function setConnectionMode(mode, announce = true) {
   if (!['direct', 'host'].includes(mode)) return;
@@ -860,6 +881,7 @@ window.addEventListener('storage', event => {
 });
 window.wasel.onRoomFound(room => {
   discoveredRoom = room;
+  discoveredRoomLastSeen = Date.now();
   $('detectedRoomText').textContent = `تم العثور على مضيف «${room.name || 'غرفة محلية'}» · ${room.address}:${room.port}`;
   $('connectDetectedBtn').disabled = false;
   if(protocolPolicy==='auto')evaluateAutoProtocol();
@@ -886,6 +908,14 @@ setInterval(() => {
     if (callPeerId === item?.remoteSessionId) closeCall(false);
   }
   if (changed && connectionMode === 'direct') refreshPeerContacts();
+  const presenceTtl = Math.max(15000, (appSettings.discoveryIntervalMs || 1800) * 6);
+  for (const [id, presence] of discoveredPresence) if (Date.now() - (presence.seenAt || 0) > presenceTtl) { discoveredPresence.delete(id); changed = true; }
+  if (discoveredRoom && Date.now() - discoveredRoomLastSeen > presenceTtl) {
+    discoveredRoom = null; $('connectDetectedBtn').disabled = true;
+    $('detectedRoomText').textContent = 'انتهت صلاحية إعلان المضيف؛ سيُعرض مجدداً عند استقباله على الشبكة.';
+    if (connectionMode === 'host' && !connected) $('connectionText').textContent = 'لم يصل إعلان مضيف حديث؛ جارٍ انتظار اكتشافه.';
+  }
+  if (changed) { renderMonitorMembers(); renderMonitorPrinters(); if (protocolPolicy === 'auto') evaluateAutoProtocol(); }
   if (windowInfo.role === 'monitor' && Date.now() - printerDirectoryLastRefresh >= 15000) refreshSharedPrinterDirectory();
 }, 5000);
 window.wasel.onRoomStarted(data => {
@@ -1433,9 +1463,32 @@ window.addEventListener('beforeunload', () => {
   socket?.disconnect();
   if (['workspace','private'].includes(windowInfo.role)) window.wasel.unregisterWindow().catch(() => {});
 });
-window.wasel.lanInfo().then(info => {
-  if (!connected) $('connectionText').textContent = `بانتظار مضيف على الشبكة · ${info.hostname}`;
-});
+function discoveryAge(timestamp) {
+  if (!timestamp) return 'لم تُسجل بعد';
+  const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  return seconds < 2 ? 'الآن' : `قبل ${seconds} ث`;
+}
+async function refreshDiscoveryStatus() {
+  try {
+    const info = await window.wasel.lanInfo(), state = info.discovery || {}, detail = $('monitorDiscoveryDetails');
+    const failures = state.failedAdapters || [];
+    let text;
+    if (!state.listenerReady) text = `استماع UDP متوقف${state.listenerError ? `: ${state.listenerError}` : ''}`;
+    else if (!state.adapterCount) text = 'استماع UDP يعمل، لكن لم تُكتشف بطاقة IPv4؛ تحقق من اتصال الشبكة.';
+    else if (!state.senderCount) text = `استماع UDP يعمل، لكن لم تُربط بطاقة بث؛ ${failures.length ? failures[0] : 'تحقق من اختيار بطاقة الشبكة.'}`;
+    else text = `UDP يعمل · بث ${state.senderCount}/${state.adapterCount} · إرسال ${discoveryAge(state.lastSendAt)} · استقبال ${discoveryAge(state.lastReceiveAt)}`;
+    if (failures.length && state.senderCount) text += ` · فشل ${failures.length} بطاقة`;
+    if (state.sendError) text += ` · آخر خطأ إرسال: ${state.sendError}`;
+    if (detail) { detail.textContent = text; detail.title = failures.join('\n') || state.listenerError || ''; }
+    const settingsDetail = $('networkDiscoveryText');
+    if (settingsDetail) settingsDetail.textContent = text;
+    if (!connected && !discoveredRoom && info.hostname) $('connectionText').textContent = `بانتظار مضيف على الشبكة · ${info.hostname}`;
+  } catch (error) {
+    if ($('monitorDiscoveryDetails')) $('monitorDiscoveryDetails').textContent = `تعذر قراءة حالة اكتشاف LAN: ${error.message}`;
+  }
+}
+refreshDiscoveryStatus();
+setInterval(refreshDiscoveryStatus, 10000);
 
 function applyTheme(theme) {
   const resolved = theme === 'system' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : theme;
@@ -1475,8 +1528,7 @@ async function loadSettings(openDialog = false) {
     $('defaultSaveDirectory').value = appSettings.defaultSaveDirectory || '';
     $('soundNotificationsCheck').checked = appSettings.soundNotifications !== false;
     $('sharePrintersCheck').checked = appSettings.sharePrinters === true;
-    try { printerView = await window.wasel.getPrinters(); renderPrinterSettings(printerView); }
-    catch (error) { $('printerList').textContent = `تعذر قراءة الطابعات المحلية: ${error.message}`; }
+    await refreshLocalPrinters(false);
     const rememberedName = localStorage.getItem('wasel-name');
     $('displayNameInput').value = rememberedName || '';
     flushPendingAutoSaves();
@@ -1488,8 +1540,30 @@ async function loadSettings(openDialog = false) {
     if (['workspace','private'].includes(windowInfo.role)) selectChat(currentChat);
   } catch (error) { toast(`تعذر تحميل الإعدادات: ${error.message}`); }
 }
+async function refreshLocalPrinters(notify = true) {
+  const button = $('refreshLocalPrinters'), list = $('printerList');
+  const hadPrinterChoices = Boolean(list?.querySelector('[data-shared-printer]'));
+  const shareDraft = $('sharePrintersCheck')?.checked;
+  const selectedDraft = new Set([...document.querySelectorAll('[data-shared-printer]:checked')].map(input => input.value));
+  if (button) button.disabled = true;
+  if (list) list.textContent = 'جارٍ إعادة فحص الطابعات المثبتة في Windows…';
+  try {
+    printerView = await window.wasel.getPrinters();
+    renderPrinterSettings(printerView);
+    if (hadPrinterChoices) {
+      $('sharePrintersCheck').checked = shareDraft;
+      document.querySelectorAll('[data-shared-printer]').forEach(input => { input.checked = selectedDraft.has(input.value); input.disabled = !shareDraft; });
+    }
+    if (!printerView?.printers?.length) list.textContent = 'لم يعثر Windows على طابعات مثبتة. تحقق من تثبيت برنامج التشغيل أو اتصال الطابعة ثم أعد الفحص.';
+    else if (notify) toast(`اكتمل الفحص: عُثر على ${printerView.printers.length} طابعة محلية.`);
+  } catch (error) {
+    if (list) list.textContent = `فشل فحص الطابعات المحلية: ${error.message}. تحقق من Windows Print Spooler ثم أعد المحاولة.`;
+    if (notify) toast(`تعذر فحص الطابعات: ${error.message}`);
+  } finally { if (button) button.disabled = false; }
+}
 $('settingsBtn').onclick = () => loadSettings(true);
 $('monitorSettingsBtn').onclick = () => loadSettings(true);
+$('refreshLocalPrinters').onclick = () => refreshLocalPrinters(true);
 $('monitorOpenMain').onclick = () => openWorkspace('general','المحادثة العامة');
 $('monitorAudioCall').onclick = () => requestCallWindow('audio', selectedMonitorTargets());
 $('monitorVideoCall').onclick = () => requestCallWindow('video', selectedMonitorTargets());
