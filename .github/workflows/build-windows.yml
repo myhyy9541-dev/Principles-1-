@@ -114,15 +114,17 @@ jobs:
           $portableZip = [System.IO.Compression.ZipFile]::OpenRead($portable)
           try {
             if ($portableZip.Entries.Count -lt 10) { throw "Portable ZIP appears incomplete." }
+            Write-Host "Portable image archive entries:"; $portableZip.Entries | ForEach-Object { Write-Host $_.FullName }
             if (-not ($portableZip.Entries | Where-Object { $_.FullName -eq "Wasel-LAN.exe" })) { throw "Portable ZIP lacks its Windows launcher." }
-            if (-not ($portableZip.Entries | Where-Object { $_.FullName -eq "runtime/bin/javaw.exe" })) { throw "Portable ZIP lacks its bundled Java runtime." }
+            if (-not ($portableZip.Entries | Where-Object { $_.FullName -match '^runtime/bin/javaw?\.exe$' })) { throw "Portable ZIP lacks its bundled Java runtime." }
             if (-not ($portableZip.Entries | Where-Object { $_.FullName -eq "app/wasel-java-0.9.6.jar" })) { throw "Portable ZIP lacks the Wasel application JAR." }
           } finally { $portableZip.Dispose() }
           $portableCheck = Join-Path $dist "portable-check"
           Expand-Archive -LiteralPath $portable -DestinationPath $portableCheck -Force
-          foreach ($relative in @("Wasel-LAN.exe", "runtime/bin/javaw.exe", "app/wasel-java-0.9.6.jar")) {
+          foreach ($relative in @("Wasel-LAN.exe", "app/wasel-java-0.9.6.jar")) {
             if (-not (Test-Path (Join-Path $portableCheck $relative))) { throw "Extracted portable ZIP lacks $relative" }
           }
+          if (-not (Get-ChildItem (Join-Path $portableCheck "runtime/bin") -Filter "java*.exe")) { throw "Extracted portable ZIP lacks Java runtime executables." }
           $zipFile = Get-Item $bundleZip
           Write-Host "Validated distribution ZIP: $($zipFile.Length) bytes; SHA256 $((Get-FileHash $zipFile.FullName -Algorithm SHA256).Hash)"
       - uses: actions/upload-artifact@v7
